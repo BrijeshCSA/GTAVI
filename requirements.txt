@@ -1,0 +1,7 @@
+
+---
+
+### 3️⃣ `requirements.txt`
+
+```txt
+vk_api==11.9.9
