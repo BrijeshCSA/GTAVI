@@ -10,21 +10,15 @@ WEATHERS = {
     "Ураган": {"emoji": "🌀", "temp": (22, 30)},
 }
 
-def update_weather(force=None):
-    cur.execute("SELECT updated_at FROM world_weather WHERE id=1")
-    last = cur.fetchone()[0]
-    now = int(time.time())
-    if force or now - last > 1800:
-        w = force or random.choice(list(WEATHERS.keys()))
-        t = random.randint(*WEATHERS[w]["temp"])
-        cur.execute("UPDATE world_weather SET weather=?, temperature=?, updated_at=? WHERE id=1",
-                    (w, t, now))
-        conn.commit()
-        return w, t
-    cur.execute("SELECT weather, temperature FROM world_weather WHERE id=1")
-    return cur.fetchone()
-
 def get_weather_text():
-    w, t = update_weather()
+    cur.execute("SELECT weather, temperature, updated_at FROM world_weather WHERE id=1")
+    row = cur.fetchone()
+    w, t, ts = row[0], row[1], row[2]
+    now = int(time.time())
+    if now - ts > 1800:
+        w = random.choice(list(WEATHERS.keys()))
+        t = random.randint(*WEATHERS[w]["temp"])
+        cur.execute("UPDATE world_weather SET weather=?, temperature=?, updated_at=? WHERE id=1", (w, t, now))
+        conn.commit()
     e = WEATHERS.get(w, {}).get("emoji", "🌡️")
     return f"{e} {w}, {t}°C"
