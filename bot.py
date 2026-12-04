@@ -1,5 +1,4 @@
-import random, json, time, datetime
-import inspect
+import random, json, time, datetime, inspect
 import vk_api
 from vk_api.longpoll import VkLongPoll, VkEventType
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
@@ -8,949 +7,1150 @@ from config import TOKEN, GROUP_ID, OWNER_ID
 from story_data import STORY, MANDATORY_START
 from map_data import DISTRICTS, LOCATION_DESC
 from weather import get_weather_text
-import modules
-from modules import (
-    user_dict, check_death, hospital_check, police_raid,
-    progress_quest, check_spam, is_muted, is_banned, has_premium,
-    start_backup, CRIME_ACTIONS, GAME_ACTIONS_TO_QUEST,
-)
+from ranks import get_rank_title, can_grant_test_rank
+import features
 
 vk_session = vk_api.VkApi(token=TOKEN)
 vk = vk_session.get_api()
 longpoll = VkLongPoll(vk_session)
 
-# ---------- СТАРТ ----------
-def check_token():
-    if not TOKEN:
-        print("[Bothost] ❌ TOKEN не задан!"); return False
-    try:
-        vk.groups.getById(group_id=GROUP_ID)
-        print(f"[Bothost] ✅ OK. GROUP={GROUP_ID} OWNER={OWNER_ID}")
-        return True
-    except Exception as e:
-        print(f"[Bothost] ❌ {e}"); return False
+# ============================================================
+#                       UI HELPERS
+# ============================================================
+SEP = "─────────────────────"
 
-if not check_token(): raise SystemExit(1)
-start_backup()
+def bar(cur, mx, w=10):
+    p = int(cur / mx * w) if mx else 0
+    p = max(0, min(w, p))
+    return "▓" * p + "░" * (w - p)
 
-# ---------- HELPERS ----------
+def frame(title):
+    return f"╭{'─'*22}╮\n│ {title.center(20)} │\n╰{'─'*22}╯"
+
 def send(peer_id, text, kb=None):
-    vk.messages.send(peer_id=peer_id, message=text,
-                     random_id=random.randint(1,2**31),
-                     keyboard=kb.get_keyboard() if kb else None)
+    try:
+        vk.messages.send(peer_id=peer_id, message=text, random_id=random.randint(1, 2**31 - 1),
+                         keyboard=kb.get_keyboard() if kb else None)
+    except vk_api.exceptions.ApiError:
+        try:
+            vk.messages.send(peer_id=peer_id, message=text, random_id=random.randint(1, 2**31 - 1))
+        except: pass
+    except: pass
 
+# ============================================================
+#                       DB HELPERS
+# ============================================================
 def get_user(vk_id):
     cur.execute("SELECT * FROM users WHERE vk_id=?", (vk_id,))
-    u = cur.fetchone()
-    if not u:
-        cur.execute("INSERT INTO users (vk_id) VALUES (?)", (vk_id,))
-        conn.commit()
+    row = cur.fetchone()
+    if not row:
+        cur.execute("INSERT INTO users (vk_id) VALUES (?)", (vk_id,)); conn.commit()
         cur.execute("SELECT * FROM users WHERE vk_id=?", (vk_id,))
-        u = cur.fetchone()
-    return u
+        row = cur.fetchone()
+    return dict(row)
 
-def update_user(vk_id, **kw):
-    cur.execute(f"UPDATE users SET {', '.join(k+'=?' for k in kw)} WHERE vk_id=?",
-                list(kw.values())+[vk_id]); conn.commit()
+def upd(vk_id, **kw):
+    if not kw: return
+    q = ", ".join(f"{k}=?" for k in kw)
+    cur.execute(f"UPDATE users SET {q} WHERE vk_id=?", list(kw.values()) + [vk_id]); conn.commit()
 
-def add_balance(vk_id, amount):
-    u = get_user(vk_id)
-    update_user(vk_id, balance=max(0, u[2]+amount))
+def add_money(vk_id, delta):
+    u = get_user(vk_id); upd(vk_id, balance=max(0, u['balance'] + delta))
 
 def add_xp(vk_id, amount):
-    u = get_user(vk_id)
-    xp = u[12]+amount; lvl = u[11]
-    while xp >= lvl*100:
-        xp -= lvl*100; lvl += 1; add_balance(vk_id, lvl*50)
-    update_user(vk_id, xp=xp, level=lvl)
+    u = get_user(vk_id); xp, lvl = u['xp'] + amount, u['level']
+    while xp >= lvl * 100:
+        xp -= lvl * 100; lvl += 1; add_money(vk_id, lvl * 50)
+    upd(vk_id, xp=xp, level=lvl)
 
-def game_is_open():
+def game_open():
     cur.execute("SELECT value FROM settings WHERE key='game_open'")
     return cur.fetchone()[0] == '1'
 
-def get_release_date():
+def release_date():
     cur.execute("SELECT value FROM settings WHERE key='release_date'")
-    return cur.fetchone()[0]
+    return cur.fetchone()[0] or ""
 
-# ---------- ДОЛЖНОСТИ И ТЕСТ ----------
-def get_rank(vk_id):
-    u = get_user(vk_id); return u[27] if len(u)>27 else 0
+def is_owner(vk_id): return vk_id == OWNER_ID and OWNER_ID != 0
+def has_test(vk_id): return bool(get_user(vk_id).get('test_access'))
+def get_rank(vk_id): return get_user(vk_id).get('rank', 0)
 
-def has_test_access(vk_id):
-    u = get_user(vk_id); return len(u)>28 and u[28]==1
+def is_banned(vk_id):
+    cur.execute("SELECT 1 FROM bans WHERE vk_id=?", (vk_id,)); return bool(cur.fetchone())
 
-def is_owner(vk_id):
-    return vk_id == OWNER_ID and OWNER_ID != 0
+def is_muted(vk_id):
+    cur.execute("SELECT until FROM mute WHERE vk_id=?", (vk_id,))
+    r = cur.fetchone(); return bool(r and r[0] > int(time.time()))
 
-def is_admin(vk_id):
-    if is_owner(vk_id): return True
+def hospital_left(vk_id):
+    cur.execute("SELECT until FROM hospital WHERE vk_id=?", (vk_id,))
+    r = cur.fetchone()
+    if r and r[0] > int(time.time()): return r[0] - int(time.time())
+    if r: cur.execute("DELETE FROM hospital WHERE vk_id=?", (vk_id,)); conn.commit()
+    return 0
+
+def process_death(vk_id):
     u = get_user(vk_id)
-    return u[7] in ('Администратор','Модератор')
+    if u['health'] > 0: return ""
+    penalty = int(u['balance'] * 0.1); add_money(vk_id, -penalty)
+    upd(vk_id, health=50, armor=0, stars=0)
+    cur.execute("INSERT OR REPLACE INTO hospital (vk_id,until,reason) VALUES (?,?,?)",
+                (vk_id, int(time.time()) + 600, "тяжёлое ранение")); conn.commit()
+    return f"\n{SEP}\n💀 Ты потерял сознание!\n💸 Штраф: {penalty} $\n🏥 Больница: 10 мин"
 
-def can_grant_test(vk_id):
-    if is_owner(vk_id): return True
-    return 20 <= get_rank(vk_id) <= 100
+def get_quests(vk_id):
+    today = datetime.date.today().isoformat()
+    cur.execute("SELECT quests, progress, claimed FROM daily_quests WHERE vk_id=? AND date=?", (vk_id, today))
+    r = cur.fetchone()
+    if r: return json.loads(r[0]), json.loads(r[1]), set(json.loads(r[2]))
+    pool = [('steal', 'Соверши 5 краж', 5, 500, 50), ('hack', 'Взломай 3 раза', 3, 800, 80),
+            ('work', 'Поработай 4 раза', 4, 400, 40), ('rob', 'Ограбь 2 магазина', 2, 1000, 100),
+            ('race', 'Победи в 2 гонках', 2, 600, 60), ('feed', 'Поешь 3 раза', 3, 200, 20)]
+    q = random.sample(pool, 3)
+    cur.execute("INSERT INTO daily_quests (vk_id,date,quests,progress,claimed) VALUES (?,?,?,?,?)",
+                (vk_id, today, json.dumps(q), json.dumps([0, 0, 0]), json.dumps([])))
+    conn.commit()
+    return q, [0, 0, 0], set()
 
-def can_access_game(vk_id):
-    u = get_user(vk_id)
-    if len(u)>28 and u[28]==1: return True, "tester"
-    if not game_is_open(): return False, "closed"
-    if not (u[4] and u[5] and u[6]): return False, "purchases"
-    return True, "ok"
+def progress_quest(vk_id, action):
+    q, p, c = get_quests(vk_id); changed = False
+    for i, item in enumerate(q):
+        if item[0] == action and i not in c and p[i] < item[2]: p[i] += 1; changed = True
+    if changed:
+        cur.execute("UPDATE daily_quests SET progress=? WHERE vk_id=? AND date=?",
+                    (json.dumps(p), vk_id, datetime.date.today().isoformat()))
+        conn.commit()
 
-PRE_RELEASE_COMMANDS = {
-    'start','help','profile','nick','release',
-    'buy_ps5','buy_gta6','register_psn',
-    'staff','roles','role','set_role','set_rank',
-    'grant_test','revoke_test','test_list','test_access',
-    'set_release','open_game','close_game','give_money',
-    'time','events','history','achievements',
-}
+# ============================================================
+#                       DATA
+# ============================================================
+WEAPONS = {'пистолет': (100, 10), 'smg': (500, 20), 'дробовик': (1000, 40), 'винтовка': (2500, 60), 'рпг': (10000, 100)}
+FOOD = {'бургер': (10, 20), 'пицца': (25, 40), 'аптечка': (50, 100)}
+CARS = {'sedan': (500, 1), 'coupe': (2000, 2), 'sport': (10000, 3), 'super': (50000, 4), 'hyper': (200000, 5)}
+HOUSES = {'квартира': (5000, 10), 'дом': (20000, 50), 'вилла': (100000, 200), 'особняк': (500000, 1000)}
+BUSINESSES = {'ларёк': (10000, 100), 'магазин': (50000, 500), 'завод': (200000, 2000), 'корпорация': (1000000, 10000)}
+JOBS = {'курьер': (50, 150, 300), 'таксист': (100, 300, 600), 'строитель': (200, 500, 900), 'программист': (300, 800, 1800), 'хакер': (500, 1500, 3600)}
 
-def is_command_allowed(vk_id, cmd):
-    if is_owner(vk_id) or has_test_access(vk_id): return True
-    if cmd in PRE_RELEASE_COMMANDS: return True
-    return game_is_open()
-
-def require_game_open(handler):
-    def w(vk_id, peer_id, args):
-        ok, reason = can_access_game(vk_id)
-        if ok: return handler(vk_id, peer_id, args)
-        if reason=="closed":
-            send(peer_id, f"🔒 GTA 6 закрыта. {get_release_date() or 'дата не назначена'}")
-        else:
-            send(peer_id, "Нужны: PS5 + PSN + GTA 6.")
-    return w
-
-# ---------- KEYBOARDS ----------
+# ============================================================
+#                       KEYBOARDS
+# ============================================================
 def kb_main():
     k = VkKeyboard()
-    k.add_button('🛒 Магазин', color=VkKeyboardColor.PRIMARY)
-    k.add_button('👤 Профиль', color=VkKeyboardColor.SECONDARY)
-    k.add_button('🎮 Играть', color=VkKeyboardColor.POSITIVE)
-    k.add_line()
-    k.add_button('💼 Работа', color=VkKeyboardColor.SECONDARY)
-    k.add_button('🚗 Машины', color=VkKeyboardColor.SECONDARY)
-    k.add_button('🏠 Дома', color=VkKeyboardColor.SECONDARY)
-    k.add_line()
-    k.add_button('👥 Кланы', color=VkKeyboardColor.SECONDARY)
-    k.add_button('🎰 Казино', color=VkKeyboardColor.SECONDARY)
-    k.add_button('ℹ️ Помощь', color=VkKeyboardColor.SECONDARY)
+    k.add_button('🛒 Магазин', color=VkKeyboardColor.PRIMARY); k.add_button('👤 Профиль', color=VkKeyboardColor.SECONDARY); k.add_button('🎮 Играть', color=VkKeyboardColor.POSITIVE)
+    k.add_line(); k.add_button('💼 Работа', color=VkKeyboardColor.SECONDARY); k.add_button('🚗 Машины', color=VkKeyboardColor.SECONDARY); k.add_button('🏠 Дома', color=VkKeyboardColor.SECONDARY)
+    k.add_line(); k.add_button('👥 Кланы', color=VkKeyboardColor.SECONDARY); k.add_button('🎰 Казино', color=VkKeyboardColor.SECONDARY); k.add_button('ℹ️ Помощь', color=VkKeyboardColor.SECONDARY)
     return k
 
 def kb_shop():
     k = VkKeyboard()
-    k.add_button('Купить PS5 (150$)', color=VkKeyboardColor.PRIMARY)
-    k.add_button('Купить GTA 6 (50$)', color=VkKeyboardColor.PRIMARY)
-    k.add_line(); k.add_button('Назад', color=VkKeyboardColor.SECONDARY)
+    k.add_button('📺 Купить PS5 (150$)', color=VkKeyboardColor.PRIMARY); k.add_button('💿 Купить GTA 6 (50$)', color=VkKeyboardColor.PRIMARY)
+    k.add_line(); k.add_button('🔙 Назад', color=VkKeyboardColor.SECONDARY)
     return k
 
 def kb_game():
     k = VkKeyboard()
-    k.add_button('🕵️ Украсть', color=VkKeyboardColor.NEGATIVE)
-    k.add_button('💻 Взломать', color=VkKeyboardColor.NEGATIVE)
-    k.add_button('🔫 Убить', color=VkKeyboardColor.NEGATIVE)
-    k.add_line()
-    k.add_button('🚨 Розыск', color=VkKeyboardColor.SECONDARY)
-    k.add_button('🏥 Лечиться', color=VkKeyboardColor.POSITIVE)
-    k.add_button('Назад', color=VkKeyboardColor.SECONDARY)
+    k.add_button('🕵️ Украсть', color=VkKeyboardColor.NEGATIVE); k.add_button('💻 Взломать', color=VkKeyboardColor.NEGATIVE); k.add_button('🔫 Убить', color=VkKeyboardColor.NEGATIVE)
+    k.add_line(); k.add_button('💊 Наркотики', color=VkKeyboardColor.NEGATIVE); k.add_button('🏧 Банкомат', color=VkKeyboardColor.NEGATIVE); k.add_button('🏦 Банк', color=VkKeyboardColor.NEGATIVE)
+    k.add_line(); k.add_button('🚨 Розыск', color=VkKeyboardColor.SECONDARY); k.add_button('🏥 Лечиться', color=VkKeyboardColor.POSITIVE); k.add_button('🔙 Назад', color=VkKeyboardColor.SECONDARY)
     return k
-
-# ---------- БАЗОВЫЕ ----------
-def cmd_start(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    send(peer_id,
-         f"🎮 GTA VI VK BOT\n\n💰 {u[2]}$\n"
-         f"📅 Релиз: {get_release_date() or 'не назначен'}\n"
-         f"🎮 Статус: {'🟢 ОТКРЫТА' if game_is_open() else '🔴 ЗАКРЫТА'}",
-         kb_main())
-
-def cmd_release(vk_id, peer_id, args):
-    send(peer_id,
-         f"📅 Релиз: {get_release_date() or 'не назначен'}\n"
-         f"🎮 {'🟢 ОТКРЫТА' if game_is_open() else '🔴 ЗАКРЫТА'}\n\n"
-         f"/buy_ps5 → /register_psn → /buy_gta6")
-
-def cmd_help(vk_id, peer_id, args):
-    if not game_is_open() and not has_test_access(vk_id) and not is_owner(vk_id):
-        send(peer_id, "📖 До релиза:\n/buy_ps5 /register_psn /buy_gta6 /release /profile")
-        return
-    send(peer_id,
-         "📖 КОМАНДЫ:\n"
-         "/profile /nick /top /daily /achievements /history /ref\n"
-         "/buy_ps5 /register_psn /buy_gta6\n"
-         "/steal /hack /rob /kill /drugs /atm_hack /bank_rob /heist\n"
-         "/work /jobs /job\n"
-         "/cars /buy_car /garage /race /refuel /repair\n"
-         "/houses /buy_house /business /buy_business /collect\n"
-         "/clan /clan_create /clan_join /clan_top /clan_chat\n"
-         "/casino /slots /roulette /blackjack /lottery\n"
-         "/bank /deposit /withdraw /interest /mine\n"
-         "/stocks /stock_buy /stock_sell /auction /bid\n"
-         "/market /buy_black /sell_drugs\n"
-         "/quests /claim_quest /search /explore\n"
-         "/duel /hospital /revive /wanted /hide /bribe\n"
-         "/time /events /travel /map /weather\n"
-         "/premium /faction /pet /friend /marry\n"
-         "/story /story_chapter /mission /story_progress\n"
-         "/play\n\n"
-         "🛠️ /staff /roles /set_role /set_rank /grant_test /revoke_test\n"
-         "/set_release /open_game /close_game /give_money /event_start /ban /mute_admin")
-
-def cmd_profile(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    rank = u[27] if len(u)>27 else 0
-    test = "✅" if (len(u)>28 and u[28]) else "❌"
-    cur.execute("SELECT COUNT(*) FROM story_progress WHERE vk_id=? AND completed=1", (vk_id,))
-    story_done = cur.fetchone()[0]
-    cur.execute("SELECT location FROM player_location WHERE vk_id=?", (vk_id,))
-    lr = cur.fetchone(); loc = lr[0] if lr else "Хэмлет"
-    send(peer_id,
-         f"👤 {u[1]} [{u[7]}]\n"
-         f"💰 {u[2]}$ (банк {u[3]}$)\n"
-         f"⭐ Ур.{u[11]} ({u[12]}/{u[11]*100})\n"
-         f"❤️ {u[9]}/100 🛡️ {u[10]}/100 🚨 {u[8]}⭐\n"
-         f"🎮 PS5:{'✅' if u[4] else '❌'} PSN:{'✅' if u[5] else '❌'} GTA6:{'✅' if u[6] else '❌'}\n"
-         f"🚗 {u[14] or '—'} 🏠 {u[16] or '—'}\n"
-         f"👥 {u[20] or '—'} 💼 {u[21] or '—'}\n"
-         f"🛠️ Должность: {rank} | 🧪 Тест: {test}\n"
-         f"📖 Сюжет: {story_done}/91 | 📍 {loc}\n"
-         f"🌦️ {get_weather_text()}")
-
-def cmd_nick(vk_id, peer_id, args):
-    if not args: send(peer_id, "/nick <ник>"); return
-    update_user(vk_id, nick=' '.join(args)[:20])
-    send(peer_id, f"✅ Ник: {' '.join(args)[:20]}")
-
-def cmd_daily(vk_id, peer_id, args):
-    u = get_user(vk_id); now = int(time.time())
-    if now - u[23] < 86400:
-        send(peer_id, f"⏳ {(86400-(now-u[23]))//3600}ч"); return
-    bonus = 100 + u[11]*20
-    add_balance(vk_id, bonus); update_user(vk_id, last_daily=now); add_xp(vk_id, 20)
-    send(peer_id, f"🎁 +{bonus}$")
-
-def cmd_top(vk_id, peer_id, args):
-    cur.execute("SELECT nick, balance, level FROM users ORDER BY balance DESC LIMIT 10")
-    txt = "🏆 ТОП-10:\n"
-    for i, r in enumerate(cur.fetchall(), 1):
-        txt += f"{i}. {r[0]} — {r[1]}$ (ур.{r[2]})\n"
-    send(peer_id, txt)
-
-# ---------- МАГАЗИН ----------
-def cmd_shop(vk_id, peer_id, args): send(peer_id, "🛒 Магазин:", kb_shop())
-
-def cmd_buy_ps5(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if u[4]: send(peer_id, "Уже есть PS5."); return
-    if u[2] < 150: send(peer_id, "150$."); return
-    update_user(vk_id, balance=u[2]-150, ps5=1)
-    send(peer_id, "✅ PS5! /register_psn")
-
-def cmd_buy_gta6(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if not u[4]: send(peer_id, "/buy_ps5"); return
-    if not u[5]: send(peer_id, "/register_psn"); return
-    if u[6]: send(peer_id, "Уже есть GTA 6."); return
-    if u[2] < 50: send(peer_id, "50$."); return
-    update_user(vk_id, balance=u[2]-50, gta6_bought=1)
-    send(peer_id, f"✅ GTA 6! Жди: {get_release_date() or '—'}")
-
-def cmd_register_psn(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if not u[4]: send(peer_id, "/buy_ps5"); return
-    if u[5]: send(peer_id, "Уже в PSN."); return
-    update_user(vk_id, psn_registered=1)
-    send(peer_id, "✅ PSN!")
-
-# ---------- ОРУЖИЕ / ЕДА ----------
-WEAPONS = {'пистолет':(100,10),'smg':(500,20),'дробовик':(1000,40),'винтовка':(2500,60),'рпг':(10000,100)}
-FOOD = {'бургер':(10,20),'пицца':(25,40),'аптечка':(50,100)}
-
-def cmd_weapons(vk_id, peer_id, args):
-    send(peer_id, "🔫 Оружие:\n" + "\n".join(f"/buy_weapon {n} — {p}$" for n,(p,d) in WEAPONS.items()))
-
-def cmd_buy_weapon(vk_id, peer_id, args):
-    if not args: send(peer_id, "/buy_weapon <n>"); return
-    n = ' '.join(args).lower()
-    if n not in WEAPONS: send(peer_id, "Нет такого."); return
-    p, d = WEAPONS[n]; u = get_user(vk_id)
-    if u[2] < p: send(peer_id, f"{p}$."); return
-    w = json.loads(u[19] or '{}'); w[n] = w.get(n,0)+1
-    update_user(vk_id, balance=u[2]-p, weapons=json.dumps(w))
-    send(peer_id, f"✅ {n}")
-
-def cmd_food(vk_id, peer_id, args):
-    send(peer_id, "🍔 Еда:\n" + "\n".join(f"/buy_food {n} — {p}$" for n,(p,h) in FOOD.items()))
-
-def cmd_buy_food(vk_id, peer_id, args):
-    if not args: send(peer_id, "/buy_food <n>"); return
-    n = ' '.join(args).lower()
-    if n not in FOOD: send(peer_id, "Нет."); return
-    p, h = FOOD[n]; u = get_user(vk_id)
-    if u[2] < p: send(peer_id, f"{p}$."); return
-    f = json.loads(u[20] or '{}'); f[n] = f.get(n,0)+1
-    update_user(vk_id, balance=u[2]-p, food=json.dumps(f))
-    send(peer_id, f"✅ {n}")
-
-def cmd_feed(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    f = json.loads(u[20] or '{}')
-    if not f: send(peer_id, "/food"); return
-    n = list(f.keys())[0]; f[n] -= 1
-    if f[n] <= 0: del f[n]
-    hp = FOOD[n][1]
-    update_user(vk_id, food=json.dumps(f), health=min(100, u[9]+hp))
-    send(peer_id, f"🍔 {n}. HP {min(100,u[9]+hp)}")
-
-def cmd_armor(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if u[2] < 500: send(peer_id, "500$."); return
-    update_user(vk_id, balance=u[2]-500, armor=100)
-    send(peer_id, "🛡️ Броня 100.")
-
-# ---------- РАБОТЫ ----------
-JOBS = {'курьер':(50,150,300),'таксист':(100,300,600),'строитель':(200,500,900),
-        'программист':(300,800,1800),'хакер':(500,1500,3600)}
-
-def cmd_jobs(vk_id, peer_id, args):
-    send(peer_id, "💼 Работы:\n" + "\n".join(f"{n}: {mn}-{mx}$" for n,(mn,mx,cd) in JOBS.items()))
-
-def cmd_job(vk_id, peer_id, args):
-    if not args:
-        u = get_user(vk_id); send(peer_id, f"Работа: {u[22] or 'нет'}"); return
-    n = ' '.join(args).lower()
-    if n not in JOBS: send(peer_id, "Нет."); return
-    update_user(vk_id, job=n); send(peer_id, f"✅ {n}")
-
-def cmd_work(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if not u[22]: send(peer_id, "/jobs"); return
-    mn, mx, cd = JOBS[u[22]]; now = int(time.time())
-    if has_premium(vk_id): cd = cd // 2
-    if now - u[24] < cd:
-        send(peer_id, f"⏳ {(cd-(now-u[24]))//60}м"); return
-    s = random.randint(mn, mx); add_balance(vk_id, s)
-    update_user(vk_id, last_work=now); add_xp(vk_id, 15)
-    send(peer_id, f"💼 +{s}$")
-
-# ---------- КРИМИНАЛ ----------
-@require_game_open
-def cmd_steal(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if u[8] >= 6: send(peer_id, "🚨 Розыск!"); return
-    if random.random() < 0.6:
-        loot = random.randint(20,100); add_balance(vk_id, loot)
-        update_user(vk_id, stars=min(u[8]+1,6)); add_xp(vk_id, 10)
-        send(peer_id, f"🕵️ +{loot}$ ({min(u[8]+1,6)}⭐)")
-    else:
-        update_user(vk_id, stars=min(u[8]+2,6))
-        send(peer_id, f"❌ {min(u[8]+2,6)}⭐")
-
-@require_game_open
-def cmd_hack(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if u[8] >= 6: send(peer_id, "🚨"); return
-    if random.random() < 0.4:
-        loot = random.randint(50,200); add_balance(vk_id, loot)
-        update_user(vk_id, stars=min(u[8]+2,6))
-        send(peer_id, f"💻 +{loot}$")
-    else:
-        update_user(vk_id, stars=min(u[8]+3,6))
-        send(peer_id, "❌")
-
-@require_game_open
-def cmd_rob(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if u[8] >= 5: send(peer_id, "🚨"); return
-    if random.random() < 0.5:
-        loot = random.randint(100,400); add_balance(vk_id, loot)
-        update_user(vk_id, stars=min(u[8]+2,6))
-        send(peer_id, f"🏪 +{loot}$")
-    else:
-        update_user(vk_id, stars=min(u[8]+3,6)); send(peer_id, "❌ +3⭐")
-
-@require_game_open
-def cmd_kill(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if u[8] >= 6: send(peer_id, "🚨"); return
-    if random.random() < 0.5:
-        update_user(vk_id, stars=min(u[8]+2,6))
-        send(peer_id, "🔫 +2⭐")
-    else:
-        update_user(vk_id, health=max(0,u[9]-30), stars=min(u[8]+1,6))
-        send(peer_id, "💥 -30HP")
-    check_death(vk_id, peer_id)
-
-@require_game_open
-def cmd_drugs(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if u[8] >= 5: send(peer_id, "🚨"); return
-    if random.random() < 0.5:
-        loot = random.randint(200,600); add_balance(vk_id, loot)
-        update_user(vk_id, stars=min(u[8]+2,6))
-        send(peer_id, f"💊 +{loot}$")
-    else:
-        update_user(vk_id, stars=min(u[8]+2,6)); send(peer_id, "❌")
-
-@require_game_open
-def cmd_atm_hack(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if u[8] >= 5: send(peer_id, "🚨"); return
-    if random.random() < 0.35:
-        loot = random.randint(300,900); add_balance(vk_id, loot)
-        update_user(vk_id, stars=min(u[8]+3,6))
-        send(peer_id, f"🏧 +{loot}$")
-    else:
-        update_user(vk_id, stars=min(u[8]+4,6)); send(peer_id, "❌")
-
-@require_game_open
-def cmd_bank_rob(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if u[8] >= 6: send(peer_id, "🚨"); return
-    if u[2] < 1000: send(peer_id, "1000$."); return
-    add_balance(vk_id, -1000)
-    if random.random() < 0.3:
-        loot = random.randint(3000,8000); add_balance(vk_id, loot)
-        update_user(vk_id, stars=5)
-        send(peer_id, f"🏦 +{loot}$")
-    else:
-        update_user(vk_id, stars=6, health=max(0,u[9]-50))
-        send(peer_id, "❌ 6⭐ -50HP")
-    check_death(vk_id, peer_id)
-
-@require_game_open
-def cmd_heist(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if u[11] < 5: send(peer_id, "Нужен 5+ ур."); return
-    if u[2] < 5000: send(peer_id, "5000$."); return
-    add_balance(vk_id, -5000)
-    if random.random() < 0.4:
-        loot = random.randint(10000,25000); add_balance(vk_id, loot)
-        update_user(vk_id, stars=6); add_xp(vk_id, 200)
-        send(peer_id, f"💎 +{loot}$")
-    else:
-        update_user(vk_id, stars=6, health=max(0,u[9]-80))
-        send(peer_id, "❌")
-    check_death(vk_id, peer_id)
-
-# ---------- РОЗЫСК ----------
-def cmd_wanted(vk_id, peer_id, args):
-    u = get_user(vk_id); send(peer_id, f"🚨 {u[8]}/6⭐, штраф {u[8]*200}$")
-
-def cmd_surrender(vk_id, peer_id, args):
-    u = get_user(vk_id); fine = u[8]*200
-    if u[2] < fine: send(peer_id, f"{fine}$."); return
-    update_user(vk_id, balance=u[2]-fine, stars=0, jail_until=int(time.time())+300)
-    send(peer_id, f"🚔 -{fine}$, 5 мин.")
-
-def cmd_bail(vk_id, peer_id, args):
-    u = get_user(vk_id); fine = u[8]*300
-    if u[2] < fine: send(peer_id, f"{fine}$."); return
-    update_user(vk_id, balance=u[2]-fine, stars=0, jail_until=0)
-    send(peer_id, f"✅ -{fine}$")
-
-def cmd_pay_fine(vk_id, peer_id, args): cmd_bail(vk_id, peer_id, args)
-
-# ---------- ТРАНСПОРТ ----------
-CARS = {'sedan':(500,1),'coupe':(2000,2),'sport':(10000,3),'super':(50000,4),'hyper':(200000,5)}
-
-def cmd_cars(vk_id, peer_id, args):
-    send(peer_id, "🚗:\n" + "\n".join(f"/buy_car {n} — {p}$" for n,(p,s) in CARS.items()))
-
-def cmd_buy_car(vk_id, peer_id, args):
-    if not args: send(peer_id, "/buy_car <n>"); return
-    n = ' '.join(args).lower()
-    if n not in CARS: send(peer_id, "Нет."); return
-    p, _ = CARS[n]; u = get_user(vk_id)
-    if u[2] < p: send(peer_id, f"{p}$."); return
-    cars = json.loads(u[16] or '[]'); cars.append(n)
-    update_user(vk_id, balance=u[2]-p, cars=json.dumps(cars), car=n)
-    send(peer_id, f"🚗 {n}")
-
-def cmd_garage(vk_id, peer_id, args):
-    u = get_user(vk_id); cars = json.loads(u[16] or '[]')
-    send(peer_id, f"🏎️ {len(cars)}: {', '.join(cars) or '—'}")
-
-def cmd_sell_car(vk_id, peer_id, args):
-    if not args: send(peer_id, "/sell_car <n>"); return
-    n = ' '.join(args).lower(); u = get_user(vk_id)
-    cars = json.loads(u[16] or '[]')
-    if n not in cars: send(peer_id, "Нет."); return
-    cars.remove(n); refund = CARS[n][0]//2
-    add_balance(vk_id, refund)
-    update_user(vk_id, cars=json.dumps(cars), car=cars[-1] if cars else None)
-    send(peer_id, f"💰 {refund}$")
-
-@require_game_open
-def cmd_race(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if not u[14]: send(peer_id, "/cars"); return
-    if u[2] < 100: send(peer_id, "100$."); return
-    add_balance(vk_id, -100)
-    speed = CARS.get(u[14], (0,1))[1]
-    if random.random() < 0.4 + speed*0.1:
-        loot = 200 + speed*150; add_balance(vk_id, loot); add_xp(vk_id, 25)
-        send(peer_id, f"🏁 +{loot}$")
-    else: send(peer_id, "🏁 Проиграл.")
-
-# ---------- НЕДВИЖИМОСТЬ ----------
-HOUSES = {'квартира':(5000,10),'дом':(20000,50),'вилла':(100000,200),'особняк':(500000,1000)}
-BUSINESSES = {'ларёк':(10000,100),'магазин':(50000,500),'завод':(200000,2000),'корпорация':(1000000,10000)}
-
-def cmd_houses(vk_id, peer_id, args):
-    send(peer_id, "🏠:\n" + "\n".join(f"/buy_house {n} — {p}$" for n,(p,i) in HOUSES.items()))
-
-def cmd_buy_house(vk_id, peer_id, args):
-    if not args: send(peer_id, "/buy_house <n>"); return
-    n = ' '.join(args).lower()
-    if n not in HOUSES: send(peer_id, "Нет."); return
-    p, _ = HOUSES[n]; u = get_user(vk_id)
-    if u[2] < p: send(peer_id, f"{p}$."); return
-    update_user(vk_id, balance=u[2]-p, house=n); send(peer_id, f"🏠 {n}")
-
-def cmd_business(vk_id, peer_id, args):
-    send(peer_id, "💼:\n" + "\n".join(f"/buy_business {n} — {p}$" for n,(p,i) in BUSINESSES.items()))
-
-def cmd_buy_business(vk_id, peer_id, args):
-    if not args: send(peer_id, "/buy_business <n>"); return
-    n = ' '.join(args).lower()
-    if n not in BUSINESSES: send(peer_id, "Нет."); return
-    p, _ = BUSINESSES[n]; u = get_user(vk_id)
-    if u[2] < p: send(peer_id, f"{p}$."); return
-    bs = json.loads(u[18] or '[]'); bs.append(n)
-    update_user(vk_id, balance=u[2]-p, businesses=json.dumps(bs))
-    send(peer_id, f"💼 {n}")
-
-def cmd_collect(vk_id, peer_id, args):
-    u = get_user(vk_id); now = int(time.time())
-    if now - u[26] < 3600:
-        send(peer_id, f"⏳ {(3600-(now-u[26]))//60}м"); return
-    total = 0
-    if u[17]: total += HOUSES[u[17]][1]
-    for b in json.loads(u[18] or '[]'): total += BUSINESSES[b][1]
-    if total == 0: send(peer_id, "Нет недвижимости."); return
-    add_balance(vk_id, total); update_user(vk_id, last_collect=now)
-    send(peer_id, f"💰 +{total}$")
-
-# ---------- КЛАНЫ ----------
-def cmd_clan_create(vk_id, peer_id, args):
-    if not args: send(peer_id, "/clan_create <название>"); return
-    n = ' '.join(args)[:20]; u = get_user(vk_id)
-    if u[21]: send(peer_id, "Уже в клане."); return
-    if u[2] < 5000: send(peer_id, "5000$."); return
-    cur.execute("SELECT name FROM clans WHERE name=?", (n,))
-    if cur.fetchone(): send(peer_id, "Существует."); return
-    add_balance(vk_id, -5000)
-    cur.execute("INSERT INTO clans (name,leader_id,members) VALUES (?,?,?)",
-                (n,vk_id,json.dumps([vk_id])))
-    update_user(vk_id, clan=n)
-    conn.commit(); send(peer_id, f"👥 «{n}» создан!")
-
-def cmd_clan_join(vk_id, peer_id, args):
-    if not args: send(peer_id, "/clan_join <n>"); return
-    n = ' '.join(args); u = get_user(vk_id)
-    if u[21]: send(peer_id, "Уже в клане."); return
-    cur.execute("SELECT members FROM clans WHERE name=?", (n,))
-    r = cur.fetchone()
-    if not r: send(peer_id, "Нет."); return
-    m = json.loads(r[0]); m.append(vk_id)
-    cur.execute("UPDATE clans SET members=? WHERE name=?", (json.dumps(m),n))
-    update_user(vk_id, clan=n); conn.commit()
-    send(peer_id, f"✅ В «{n}»")
-
-def cmd_clan_leave(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if not u[21]: send(peer_id, "Не в клане."); return
-    cur.execute("SELECT members FROM clans WHERE name=?", (u[21],))
-    m = json.loads(cur.fetchone()[0])
-    if vk_id in m: m.remove(vk_id)
-    cur.execute("UPDATE clans SET members=? WHERE name=?", (json.dumps(m),u[21]))
-    update_user(vk_id, clan=None); conn.commit()
-    send(peer_id, "Вышел.")
-
-def cmd_clan(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if not u[21]:
-        send(peer_id, "/clan_create <n>\n/clan_join <n>"); return
-    cur.execute("SELECT * FROM clans WHERE name=?", (u[21],))
-    c = cur.fetchone()
-    send(peer_id, f"👥 «{c[0]}»\nУчастников: {len(json.loads(c[2]))}\nКазна: {c[3]}$\nПобед: {c[5]}")
-
-def cmd_clan_war(vk_id, peer_id, args):
-    if not args: send(peer_id, "/clan_war <клан>"); return
-    n = ' '.join(args); u = get_user(vk_id)
-    if not u[21]: send(peer_id, "Нет клана."); return
-    cur.execute("SELECT members FROM clans WHERE name IN (?,?)", (u[21], n))
-    rs = cur.fetchall()
-    if len(rs) < 2: send(peer_id, "Нет."); return
-    a, b = len(json.loads(rs[0][0])), len(json.loads(rs[1][0]))
-    if random.random() < a/(a+b):
-        cur.execute("UPDATE clans SET wars_won=wars_won+1 WHERE name=?", (u[21],))
-        conn.commit(); send(peer_id, f"🏆 «{u[21]}» победил!")
-    else: send(peer_id, f"💀 «{n}» победил.")
-
-# ---------- КАЗИНО ----------
-@require_game_open
-def cmd_slots(vk_id, peer_id, args):
-    u = get_user(vk_id); bet = int(args[0]) if args and args[0].isdigit() else 100
-    if u[2] < bet: send(peer_id, "Мало."); return
-    add_balance(vk_id, -bet)
-    s = [random.choice(['🍒','🍋','🍊','💎','7️⃣']) for _ in range(3)]
-    if s[0]==s[1]==s[2]:
-        win = bet*(10 if s[0]=='7️⃣' else 5); add_balance(vk_id, win)
-        send(peer_id, f"🎰 {' '.join(s)} ДЖЕКПОТ +{win}$")
-    elif s[0]==s[1] or s[1]==s[2]:
-        add_balance(vk_id, bet*2); send(peer_id, f"🎰 {' '.join(s)} +{bet}$")
-    else: send(peer_id, f"🎰 {' '.join(s)} -{bet}$")
-
-@require_game_open
-def cmd_roulette(vk_id, peer_id, args):
-    u = get_user(vk_id); bet = int(args[0]) if args and args[0].isdigit() else 100
-    if u[2] < bet: send(peer_id, "Мало."); return
-    add_balance(vk_id, -bet); n = random.randint(0,36)
-    if n == 0: send(peer_id, "🎡 0 -" + str(bet) + "$")
-    elif n % 2 == 0:
-        add_balance(vk_id, bet*2); send(peer_id, f"🎡 {n} +{bet}$")
-    else: send(peer_id, f"🎡 {n} -{bet}$")
-
-@require_game_open
-def cmd_blackjack(vk_id, peer_id, args):
-    u = get_user(vk_id); bet = int(args[0]) if args and args[0].isdigit() else 100
-    if u[2] < bet: send(peer_id, "Мало."); return
-    add_balance(vk_id, -bet)
-    you, dealer = random.randint(15,21), random.randint(15,21)
-    if you > dealer:
-        add_balance(vk_id, bet*2); send(peer_id, f"🃏 {you}/{dealer} +{bet}$")
-    elif you == dealer:
-        add_balance(vk_id, bet); send(peer_id, f"🃏 Ничья {you}")
-    else: send(peer_id, f"🃏 {you}/{dealer} -{bet}$")
-
-@require_game_open
-def cmd_lottery(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if u[2] < 50: send(peer_id, "50$."); return
-    add_balance(vk_id, -50)
-    if random.random() < 0.05:
-        add_balance(vk_id, 10000); send(peer_id, "🎟️ +10000$")
-    else: send(peer_id, "🎟️ Пусто.")
-
-@require_game_open
-def cmd_casino(vk_id, peer_id, args):
-    send(peer_id, "🎰 /slots /roulette /blackjack /lottery <ставка>")
-
-# ---------- БАНК ----------
-def cmd_bank(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    send(peer_id, f"🏦 Наличные {u[2]}$ | Банк {u[3]}$\n/deposit /withdraw")
-
-def cmd_deposit(vk_id, peer_id, args):
-    if not args or not args[0].isdigit(): send(peer_id, "/deposit <сумма>"); return
-    s = int(args[0]); u = get_user(vk_id)
-    if u[2] < s: send(peer_id, "Мало."); return
-    update_user(vk_id, balance=u[2]-s, bank=u[3]+s)
-    send(peer_id, f"✅ +{s}$")
-
-def cmd_withdraw(vk_id, peer_id, args):
-    if not args or not args[0].isdigit(): send(peer_id, "/withdraw <сумма>"); return
-    s = int(args[0]); u = get_user(vk_id)
-    if u[3] < s: send(peer_id, "Мало в банке."); return
-    update_user(vk_id, balance=u[2]+s, bank=u[3]-s)
-    send(peer_id, f"✅ -{s}$")
-
-# ---------- ЗДОРОВЬЕ ----------
-def cmd_heal(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if u[2] < 50: send(peer_id, "50$."); return
-    update_user(vk_id, balance=u[2]-50, health=100)
-    send(peer_id, "🏥 HP 100.")
-
-# ---------- ИГРА ----------
-def cmd_play(vk_id, peer_id, args):
-    ok, reason = can_access_game(vk_id)
-    if not ok:
-        if reason == "closed":
-            send(peer_id, f"🔒 {get_release_date() or 'дата не назначена'}")
-        else: send(peer_id, "Нужны PS5 + PSN + GTA 6.")
-        return
-    cur.execute("SELECT COUNT(*) FROM story_progress WHERE vk_id=? AND completed=1", (vk_id,))
-    if cur.fetchone()[0] < len(MANDATORY_START):
-        send(peer_id, "⚠️ Сначала стартовые миссии:\n" +
-             "\n".join("/mission "+m for m in MANDATORY_START))
-        return
-    tag = " 🧪 ТЕСТ" if reason == "tester" else ""
-    send(peer_id, f"🎮 Меню{tag}:", kb_game())
-
-# ---------- СЮЖЕТ ----------
-def check_mandatory(vk_id):
-    cur.execute("SELECT COUNT(*) FROM story_progress WHERE vk_id=? AND completed=1", (vk_id,))
-    return cur.fetchone()[0] >= len(MANDATORY_START)
-
-def cmd_story(vk_id, peer_id, args):
-    if not game_is_open() and not has_test_access(vk_id) and not is_owner(vk_id):
-        send(peer_id, "🔒 После релиза."); return
-    txt = "📖 СЮЖЕТ (5 глав, 91 миссия):\n\n"
-    for c, d in STORY.items():
-        txt += f"{d['title']}\n📍 {d['location']} | {len(d['missions'])} миссий\n\n"
-    txt += "/story_chapter <1-5>"
-    send(peer_id, txt)
-
-def cmd_story_chapter(vk_id, peer_id, args):
-    if not game_is_open() and not has_test_access(vk_id) and not is_owner(vk_id):
-        send(peer_id, "🔒"); return
-    if not args: send(peer_id, "/story_chapter <1-5>"); return
-    c = args[0]
-    if c not in STORY: send(peer_id, "1-5."); return
-    d = STORY[c]
-    cur.execute("SELECT mission_id, completed FROM story_progress WHERE vk_id=?", (vk_id,))
-    done = dict(cur.fetchall())
-    txt = f"{d['title']}\n\n"
-    for m in d['missions']:
-        mark = "✅" if done.get(m['id']) else "⬜"
-        txt += f"{mark} {m['name']}\n"
-    txt += f"\n/mission <id>"
-    send(peer_id, txt)
-
-def cmd_mission(vk_id, peer_id, args):
-    if not game_is_open() and not has_test_access(vk_id) and not is_owner(vk_id):
-        send(peer_id, "🔒"); return
-    if not args: send(peer_id, "/mission <id>"); return
-    mid = args[0]; found = None
-    for c, d in STORY.items():
-        for m in d['missions']:
-            if m['id'] == mid: found = (c, m, d); break
-        if found: break
-    if not found: send(peer_id, "Не найдено."); return
-    c, m, d = found
-    if not check_mandatory(vk_id) and mid not in MANDATORY_START:
-        send(peer_id, "Сначала стартовые: " + ", ".join(MANDATORY_START)); return
-    idx = d['missions'].index(m)
-    if idx > 0:
-        prev = d['missions'][idx-1]['id']
-        cur.execute("SELECT completed FROM story_progress WHERE vk_id=? AND mission_id=?", (vk_id,prev))
-        r = cur.fetchone()
-        if not r or not r[0]:
-            send(peer_id, f"Сначала: /mission {prev}"); return
-    cur.execute("INSERT OR REPLACE INTO story_progress (vk_id,mission_id,completed,completed_at) VALUES (?,?,1,?)",
-                (vk_id,mid,int(time.time())))
-    conn.commit(); add_balance(vk_id, 200); add_xp(vk_id, 50)
-    send(peer_id, f"✅ «{m['name']}» +200$ +50XP")
-
-def cmd_story_progress(vk_id, peer_id, args):
-    cur.execute("SELECT COUNT(*) FROM story_progress WHERE vk_id=? AND completed=1", (vk_id,))
-    total = sum(len(d['missions']) for d in STORY.values())
-    send(peer_id, f"📊 {cur.fetchone()[0]}/{total}")
-
-# ---------- КАРТА / ПОГОДА ----------
-def cmd_map(vk_id, peer_id, args):
-    if not game_is_open() and not has_test_access(vk_id) and not is_owner(vk_id):
-        send(peer_id, "🔒"); return
-    cur.execute("SELECT location, district FROM player_location WHERE vk_id=?", (vk_id,))
-    r = cur.fetchone(); loc, dist = (r[0], r[1]) if r else ("Хэмлет", "Мариана")
-    txt = f"🗺️ КАРТА\n📍 {loc} ({dist})\n\n"
-    for d, locs in DISTRICTS.items():
-        txt += f"🏙️ {d}: {', '.join(locs[:3])}...\n"
-    txt += "\n/travel <локация>"
-    send(peer_id, txt)
-
-def cmd_travel(vk_id, peer_id, args):
-    if not game_is_open() and not has_test_access(vk_id) and not is_owner(vk_id):
-        send(peer_id, "🔒"); return
-    if not args: send(peer_id, "/travel <локация>"); return
-    dest = ' '.join(args).title(); fd = None
-    for d, locs in DISTRICTS.items():
-        if dest in locs or dest == d: fd = d; break
-    if not fd: send(peer_id, "Не найдено. /map"); return
-    cur.execute("INSERT OR REPLACE INTO player_location (vk_id,location,district) VALUES (?,?,?)",
-                (vk_id,dest,fd))
-    conn.commit()
-    send(peer_id, f"🚗 {dest} ({fd})\n{LOCATION_DESC.get(dest,'')}\n\n{get_weather_text()}")
-
-def cmd_weather(vk_id, peer_id, args):
-    if not game_is_open() and not has_test_access(vk_id) and not is_owner(vk_id):
-        send(peer_id, "🔒"); return
-    cur.execute("SELECT location FROM player_location WHERE vk_id=?", (vk_id,))
-    r = cur.fetchone(); loc = r[0] if r else "Леонида"
-    send(peer_id, f"🌦️ {loc}: {get_weather_text()}")
-
-# ---------- АДМИН ----------
-def cmd_set_release(vk_id, peer_id, args):
-    if not is_owner(vk_id): send(peer_id, "⛔"); return
-    cur.execute("UPDATE settings SET value=? WHERE key='release_date'", (' '.join(args),))
-    conn.commit(); send(peer_id, f"✅ {' '.join(args)}")
-
-def cmd_open_game(vk_id, peer_id, args):
-    if not is_owner(vk_id): send(peer_id, "⛔"); return
-    cur.execute("UPDATE settings SET value='1' WHERE key='game_open'")
-    conn.commit(); send(peer_id, "🎉 GTA 6 ОТКРЫТА!")
-
-def cmd_close_game(vk_id, peer_id, args):
-    if not is_owner(vk_id): send(peer_id, "⛔"); return
-    cur.execute("UPDATE settings SET value='0' WHERE key='game_open'")
-    conn.commit(); send(peer_id, "🔒 Закрыта.")
-
-def cmd_staff(vk_id, peer_id, args):
-    cur.execute("SELECT nick, role, vk_id, rank, test_access FROM users WHERE role!='Игрок' OR rank>0 ORDER BY rank DESC")
-    rows = cur.fetchall()
-    if not rows: send(peer_id, "Пусто."); return
-    txt = "🛠️ Состав:\n"
-    for r in rows:
-        mark = "🧪" if r[3] >= 20 else ""
-        t = " [ТЕСТ]" if r[4] else ""
-        txt += f"• {r[0]} — {r[1]} (должность {r[3]}) {mark}{t}\n"
-    send(peer_id, txt)
-
-def cmd_roles(vk_id, peer_id, args):
-    send(peer_id, "📋 Игрок / Модератор / Администратор / Владелец")
-
-def cmd_role(vk_id, peer_id, args):
-    u = get_user(vk_id); send(peer_id, f"Твоя: {u[7]}")
-
-def cmd_set_role(vk_id, peer_id, args):
-    if not is_owner(vk_id): send(peer_id, "⛔"); return
-    if len(args)<2: send(peer_id, "/set_role <id> <роль>"); return
-    t = int(args[0].replace('id','').strip()); role = ' '.join(args[1:])
-    if role not in ['Игрок','Модератор','Администратор','Владелец']:
-        send(peer_id, "Неверная."); return
-    get_user(t); update_user(t, role=role)
-    send(peer_id, f"✅ {t} → {role}")
-
-def cmd_set_rank(vk_id, peer_id, args):
-    if not is_owner(vk_id): send(peer_id, "⛔"); return
-    if len(args)<2 or not args[1].lstrip('-').isdigit():
-        send(peer_id, "/set_rank <id> <0-100>"); return
-    t = int(args[0].replace('id','').strip()); rk = int(args[1])
-    if not 0 <= rk <= 100: send(peer_id, "0-100."); return
-    get_user(t); update_user(t, rank=rk)
-    note = " ✅ может выдавать тест" if 20 <= rk <= 100 else " ❌"
-    send(peer_id, f"✅ {t} → {rk}{note}")
-
-def cmd_grant_test(vk_id, peer_id, args):
-    if not can_grant_test(vk_id): send(peer_id, "⛔ Нужна должность 20–100."); return
-    if not args: send(peer_id, "/grant_test <id>"); return
-    t = int(args[0].replace('id','').strip())
-    get_user(t)
-    update_user(t, test_access=1, test_granted_by=vk_id, test_granted_at=int(time.time()))
-    send(peer_id, f"🧪 Тест выдан {t}.")
-
-def cmd_revoke_test(vk_id, peer_id, args):
-    if not can_grant_test(vk_id): send(peer_id, "⛔"); return
-    if not args: send(peer_id, "/revoke_test <id>"); return
-    t = int(args[0].replace('id','').strip())
-    update_user(t, test_access=0, test_granted_by=0, test_granted_at=0)
-    send(peer_id, f"✅ Отозван у {t}.")
-
-def cmd_test_list(vk_id, peer_id, args):
-    cur.execute("SELECT vk_id, nick, test_granted_by, test_granted_at FROM users WHERE test_access=1 ORDER BY test_granted_at DESC")
-    rows = cur.fetchall()
-    if not rows: send(peer_id, "Нет тестеров."); return
-    txt = f"🧪 Тестеров: {len(rows)}\n"
-    for r in rows:
-        ts = datetime.datetime.fromtimestamp(r[3]).strftime('%d.%m') if r[3] else "—"
-        txt += f"• {r[1]} (id{r[0]}) — выдал id{r[2]}, {ts}\n"
-    send(peer_id, txt)
-
-def cmd_test_access(vk_id, peer_id, args):
-    u = get_user(vk_id)
-    if len(u)>28 and u[28]:
-        ts = datetime.datetime.fromtimestamp(u[30]).strftime('%d.%m %H:%M') if u[30] else "—"
-        send(peer_id, f"🧪 ✅ Выдал id{u[29]}, {ts}")
-    else: send(peer_id, "🧪 ❌")
-
-def cmd_give_money(vk_id, peer_id, args):
-    if not is_owner(vk_id): send(peer_id, "⛔"); return
-    if len(args)<2: send(peer_id, "/give_money <id> <сумма>"); return
-    t = int(args[0].replace('id','').strip()); s = int(args[1])
-    get_user(t); add_balance(t, s)
-    send(peer_id, f"✅ +{s}$ → {t}")
-
-# ---------- DISPATCH ----------
-COMMANDS = {
-    'start': cmd_start, 'help': cmd_help, 'profile': cmd_profile, 'nick': cmd_nick,
-    'daily': cmd_daily, 'top': cmd_top, 'level': cmd_profile, 'release': cmd_release,
-    'shop': cmd_shop, 'buy_ps5': cmd_buy_ps5, 'buy_gta6': cmd_buy_gta6,
-    'register_psn': cmd_register_psn,
-    'weapons': cmd_weapons, 'buy_weapon': cmd_buy_weapon,
-    'food': cmd_food, 'buy_food': cmd_buy_food, 'feed': cmd_feed, 'armor': cmd_armor,
-    'jobs': cmd_jobs, 'job': cmd_job, 'work': cmd_work,
-    'steal': cmd_steal, 'hack': cmd_hack, 'rob': cmd_rob, 'kill': cmd_kill,
-    'drugs': cmd_drugs, 'atm_hack': cmd_atm_hack,
-    'bank_rob': cmd_bank_rob, 'heist': cmd_heist,
-    'wanted': cmd_wanted, 'surrender': cmd_surrender, 'bail': cmd_bail, 'pay_fine': cmd_pay_fine,
-    'cars': cmd_cars, 'buy_car': cmd_buy_car, 'garage': cmd_garage,
-    'sell_car': cmd_sell_car, 'race': cmd_race,
-    'houses': cmd_houses, 'buy_house': cmd_buy_house,
-    'business': cmd_business, 'buy_business': cmd_buy_business, 'collect': cmd_collect,
-    'clan': cmd_clan, 'clan_create': cmd_clan_create, 'clan_join': cmd_clan_join,
-    'clan_leave': cmd_clan_leave, 'clan_war': cmd_clan_war,
-    'casino': cmd_casino, 'slots': cmd_slots, 'roulette': cmd_roulette,
-    'blackjack': cmd_blackjack, 'lottery': cmd_lottery,
-    'bank': cmd_bank, 'deposit': cmd_deposit, 'withdraw': cmd_withdraw,
-    'heal': cmd_heal, 'play': cmd_play,
-    'story': cmd_story, 'story_chapter': cmd_story_chapter,
-    'mission': cmd_mission, 'story_progress': cmd_story_progress,
-    'map': cmd_map, 'travel': cmd_travel, 'weather': cmd_weather,
-    'set_release': cmd_set_release, 'open_game': cmd_open_game, 'close_game': cmd_close_game,
-    'staff': cmd_staff, 'roles': cmd_roles, 'role': cmd_role, 'set_role': cmd_set_role,
-    'set_rank': cmd_set_rank, 'grant_test': cmd_grant_test, 'revoke_test': cmd_revoke_test,
-    'test_list': cmd_test_list, 'test_access': cmd_test_access,
-    'give_money': cmd_give_money,
-}
-COMMANDS.update(modules.COMMANDS_EXT)
 
 BUTTON_MAP = {
     '🛒 Магазин': '/shop', '👤 Профиль': '/profile', '🎮 Играть': '/play',
     '💼 Работа': '/jobs', '🚗 Машины': '/cars', '🏠 Дома': '/houses',
     '👥 Кланы': '/clan', '🎰 Казино': '/casino', 'ℹ️ Помощь': '/help',
-    'Купить PS5 (150$)': '/buy_ps5', 'Купить GTA 6 (50$)': '/buy_gta6',
-    'Назад': '/start',
+    '📺 Купить PS5 (150$)': '/buy_ps5', '💿 Купить GTA 6 (50$)': '/buy_gta6',
+    '🔙 Назад': '/start',
     '🕵️ Украсть': '/steal', '💻 Взломать': '/hack', '🔫 Убить': '/kill',
+    '💊 Наркотики': '/drugs', '🏧 Банкомат': '/atm_hack', '🏦 Банк': '/bank',
     '🚨 Розыск': '/wanted', '🏥 Лечиться': '/heal',
 }
 
-def dispatch(vk_id, peer_id, text):
-    text = text.strip()
+# ============================================================
+#                       BASE COMMANDS
+# ============================================================
+def cmd_start(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    status = "🟢 ОТКРЫТА" if game_open() else "🔴 ЗАКРЫТА"
+    text = (f"{frame('GTA VI BOT')}\n\n🌴 Добро пожаловать в Леониду!\n{SEP}\n"
+            f"💰 Баланс: {u['balance']} $\n⭐ Уровень: {u['level']}\n"
+            f"📅 Релиз: {release_date() or 'не назначена'}\n🎮 Статус: {status}\n{SEP}\n"
+            f"🛒 /buy_ps5 → /register_psn → /buy_gta6\n📖 /help — все команды")
+    send(peer_id, text, kb_main())
 
-    if is_banned(vk_id): return
-    if is_muted(vk_id): return
-    if not check_spam(vk_id):
-        send(peer_id, "⏳ Мут 30 сек."); return
+def cmd_help(vk_id, peer_id, args):
+    if not game_open() and not has_test(vk_id) and not is_owner(vk_id):
+        send(peer_id, f"{frame('ДО РЕЛИЗА')}\n\n🛒 /buy_ps5 — PlayStation 5 (150 $)\n📝 /register_psn — регистрация PSN\n💿 /buy_gta6 — GTA 6 (50 $)\n📅 /release — дата релиза\n👤 /profile — профиль\n{SEP}\n⏳ Мир откроется: {release_date() or '—'}")
+        return
+    send(peer_id, f"{frame('КОМАНДЫ')}\n"
+         f"👤 /profile /nick /top /daily /achievements\n"
+         f"🛒 /shop /buy_ps5 /buy_gta6 /register_psn\n"
+         f"⚔️ /weapons /buy_weapon /food /buy_food /armor\n"
+         f"💼 /work /jobs /job\n"
+         f"🕵️ /steal /hack /rob /kill /drugs /atm_hack /bank_rob /heist\n"
+         f"🚨 /wanted /surrender /bail /hide /bribe /hospital /revive\n"
+         f"🚗 /cars /buy_car /garage /sell_car /race /refuel /repair\n"
+         f"🏠 /houses /buy_house /business /buy_business /collect\n"
+         f"👥 /clan /clan_create /clan_join /clan_leave /clan_war /clan_top\n"
+         f"🎰 /casino /slots /roulette /blackjack /lottery\n"
+         f"🏦 /bank /deposit /withdraw /interest\n"
+         f"📈 /stocks /stock_buy /stock_sell\n"
+         f"🕶️ /market /buy_black /sell_drugs\n"
+         f"📋 /quests /claim_quest\n"
+         f"⚔️ /duel /duel_accept /duel_decline\n"
+         f"📖 /story /story_chapter /mission /story_progress\n"
+         f"🗺️ /map /travel /weather /time\n"
+         f"🎮 /play\n{SEP}\n"
+         f"⚡ /energy /rest /drink\n"
+         f"🎭 /faction\n"
+         f"🌍 /events\n"
+         f"🥊 /fight <id> <ставка>\n"
+         f"📦 /collect_pack /collection /claim_collection\n"
+         f"🚔 /jail /escape\n"
+         f"🪙 /vice /mine_vice /sell_vice\n"
+         f"🏠 /rent /rentals /rent_take\n"
+         f"🐾 /pet\n"
+         f"🚤 /boats /buy_boat\n"
+         f"✈️ /planes /buy_plane\n"
+         f"🛠️ Админ: /staff /roles /set_role /set_rank\n"
+         f"/grant_test /revoke_test /set_release /open_game\n"
+         f"/close_game /give_money /ban /mute_admin /audit")
 
+def cmd_release(vk_id, peer_id, args):
+    status = "🟢 ОТКРЫТА" if game_open() else "🔴 ЗАКРЫТА"
+    send(peer_id, f"{frame('РЕЛИЗ')}\n\n📅 Дата: {release_date() or 'не назначена'}\n🎮 Статус: {status}\n{SEP}\n🛒 /buy_ps5 → /register_psn → /buy_gta6")
+
+def cmd_profile(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    cur.execute("SELECT COUNT(*) FROM story_progress WHERE vk_id=? AND completed=1", (vk_id,))
+    done = cur.fetchone()[0]; total = sum(len(d['missions']) for d in STORY.values())
+    cur.execute("SELECT location FROM player_location WHERE vk_id=?", (vk_id,))
+    r = cur.fetchone(); loc = r[0] if r else "Хэмлет"
+    stars = "⭐" * u['stars'] + "☆" * (6 - u['stars'])
+    rank = get_rank(vk_id); energy = features.regen_energy(vk_id)
+    send(peer_id, f"{frame('ПРОФИЛЬ')}\n👤 {u['nick']}\n🎖 {u['role']}\n{SEP}\n"
+         f"📊 Ур. {u['level']} ({u['xp']}/{u['level']*100} XP)\n💰 {u['balance']} $ | 🏦 {u['bank']} $\n"
+         f"❤️ [{bar(u['health'], 100)}] {u['health']}\n🛡 [{bar(u['armor'], 100)}] {u['armor']}\n🚨 {stars}\n{SEP}\n"
+         f"🎮 PS5 {'✅' if u['ps5'] else '❌'} | PSN {'✅' if u['psn_registered'] else '❌'} | GTA6 {'✅' if u['gta6_bought'] else '❌'}\n"
+         f"🚗 {u['car'] or '—'} | 🏠 {u['house'] or '—'}\n👥 {u['clan'] or '—'} | 💼 {u['job'] or '—'}\n"
+         f"📍 {loc}\n🌦 {get_weather_text()}\n{SEP}\n📖 Сюжет: [{bar(done, total)}] {done}/{total}\n"
+         f"🛠 Должность: {rank} ({get_rank_title(rank)})\n🧪 Тест: {'✅' if u.get('test_access') else '❌'}\n"
+         f"🎭 Фракция: {u.get('faction') or '—'}\n⚡ Энергия: {energy}/100\n🐾 Питомец: {u.get('pet_effect') or '—'}")
+
+def cmd_nick(vk_id, peer_id, args):
+    if not args: send(peer_id, "ℹ️ /nick <новый_ник>"); return
+    nick = ' '.join(args)[:20]; upd(vk_id, nick=nick); send(peer_id, f"✅ Ник изменён: {nick}")
+
+def cmd_daily(vk_id, peer_id, args):
+    u = get_user(vk_id); now = int(time.time())
+    if now - u['last_daily'] < 86400:
+        left = 86400 - (now - u['last_daily']); send(peer_id, f"⏳ Бонус через {left//3600}ч {(left%3600)//60}м"); return
+    bonus = 100 + u['level'] * 20; add_money(vk_id, bonus); upd(vk_id, last_daily=now); add_xp(vk_id, 20)
+    send(peer_id, f"🎁 Ежедневный бонус\n{SEP}\n💰 +{bonus} $\n⭐ +20 XP")
+
+def cmd_top(vk_id, peer_id, args):
+    cur.execute("SELECT nick, balance, level FROM users ORDER BY balance DESC LIMIT 10")
+    txt = f"{frame('ТОП-10')}\n"
+    for i, r in enumerate(cur.fetchall(), 1): txt += f"{i}. {r[0]} — {r[1]} $ (ур.{r[2]})\n"
+    send(peer_id, txt)
+
+def cmd_time(vk_id, peer_id, args):
+    h = datetime.datetime.now().hour
+    phase = "🌙 Ночь (x2 кражи)" if (h < 6 or h >= 22) else "🌅 Утро" if h < 12 else "☀️ День" if h < 18 else "🌇 Вечер"
+    send(peer_id, f"🕐 {phase}\n🌦 {get_weather_text()}")
+
+# ============================================================
+#                       SHOP
+# ============================================================
+def cmd_shop(vk_id, peer_id, args): send(peer_id, f"{frame('МАГАЗИН')}\nВыбери действие:", kb_shop())
+def cmd_buy_ps5(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u['ps5']: send(peer_id, "✅ У тебя уже есть PS5."); return
+    if u['balance'] < 150: send(peer_id, "❌ Нужно 150 $."); return
+    upd(vk_id, balance=u['balance'] - 150, ps5=1); send(peer_id, "✅ PlayStation 5 куплена!\n📝 /register_psn — регистрация")
+def cmd_register_psn(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if not u['ps5']: send(peer_id, "❌ Сначала /buy_ps5"); return
+    if u['psn_registered']: send(peer_id, "✅ Уже зарегистрирован в PSN."); return
+    upd(vk_id, psn_registered=1); send(peer_id, "✅ PSN аккаунт создан!\n💿 /buy_gta6 — купить игру")
+def cmd_buy_gta6(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if not u['ps5']: send(peer_id, "❌ /buy_ps5"); return
+    if not u['psn_registered']: send(peer_id, "❌ /register_psn"); return
+    if u['gta6_bought']: send(peer_id, "✅ GTA 6 уже куплена."); return
+    if u['balance'] < 50: send(peer_id, "❌ Нужно 50 $."); return
+    upd(vk_id, balance=u['balance'] - 50, gta6_bought=1); send(peer_id, f"✅ GTA 6 куплена!\n📅 Жди: {release_date() or 'дату релиза'}")
+
+def cmd_weapons(vk_id, peer_id, args):
+    txt = f"{frame('ОРУЖИЕ')}\n"
+    for n, (p, d) in WEAPONS.items(): txt += f"🔫 {n} — {p} $ (урон {d})\n"
+    txt += "\n/buy_weapon <название>"; send(peer_id, txt)
+
+def cmd_buy_weapon(vk_id, peer_id, args):
+    if not args: send(peer_id, "/buy_weapon <название>"); return
+    n = ' '.join(args).lower()
+    if n not in WEAPONS: send(peer_id, "❌ Нет такого."); return
+    p, _ = WEAPONS[n]; u = get_user(vk_id)
+    if u['balance'] < p: send(peer_id, f"❌ Нужно {p} $."); return
+    w = json.loads(u['weapons'] or '{}'); w[n] = w.get(n, 0) + 1
+    upd(vk_id, balance=u['balance'] - p, weapons=json.dumps(w)); send(peer_id, f"✅ Куплено: {n}")
+
+def cmd_food(vk_id, peer_id, args):
+    txt = f"{frame('ЕДА')}\n"
+    for n, (p, h) in FOOD.items(): txt += f"🍔 {n} — {p} $ (+{h} HP)\n"
+    txt += "\n/buy_food <название>"; send(peer_id, txt)
+
+def cmd_buy_food(vk_id, peer_id, args):
+    if not args: send(peer_id, "/buy_food <название>"); return
+    n = ' '.join(args).lower()
+    if n not in FOOD: send(peer_id, "❌ Нет."); return
+    p, _ = FOOD[n]; u = get_user(vk_id)
+    if u['balance'] < p: send(peer_id, f"❌ {p} $."); return
+    f = json.loads(u['food'] or '{}'); f[n] = f.get(n, 0) + 1
+    upd(vk_id, balance=u['balance'] - p, food=json.dumps(f)); send(peer_id, f"✅ Куплено: {n}")
+
+def cmd_feed(vk_id, peer_id, args):
+    u = get_user(vk_id); f = json.loads(u['food'] or '{}')
+    if not f: send(peer_id, "❌ /food"); return
+    n = list(f.keys())[0]; f[n] -= 1
+    if f[n] <= 0: del f[n]
+    hp = FOOD[n][1]; upd(vk_id, food=json.dumps(f), health=min(100, u['health'] + hp))
+    send(peer_id, f"🍔 {n}\n❤️ +{hp} HP")
+
+def cmd_armor(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u['balance'] < 500: send(peer_id, "❌ 500 $."); return
+    upd(vk_id, balance=u['balance'] - 500, armor=100); send(peer_id, "🛡️ Броня 100/100")
+
+# ============================================================
+#                       WORK
+# ============================================================
+def cmd_jobs(vk_id, peer_id, args):
+    txt = f"{frame('РАБОТЫ')}\n"
+    for n, (mn, mx, cd) in JOBS.items(): txt += f"💼 {n}: {mn}-{mx} $ (кд {cd//60}м)\n"
+    txt += "\n/job <название>"; send(peer_id, txt)
+
+def cmd_job(vk_id, peer_id, args):
+    if not args: u = get_user(vk_id); send(peer_id, f"💼 {u['job'] or 'не трудоустроен'}"); return
+    n = ' '.join(args).lower()
+    if n not in JOBS: send(peer_id, "❌ Нет такой."); return
+    upd(vk_id, job=n); send(peer_id, f"✅ Работа: {n}")
+
+def cmd_work(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if not u['job']: send(peer_id, "❌ /jobs"); return
+    mn, mx, cd = JOBS[u['job']]; now = int(time.time())
+    if now - u['last_work'] < cd:
+        left = cd - (now - u['last_work']); send(peer_id, f"⏳ Отдых: {left//60}м {left%60}с"); return
+    s = random.randint(mn, mx); add_money(vk_id, s); upd(vk_id, last_work=now); add_xp(vk_id, 15)
+    send(peer_id, f"💼 Работа\n{SEP}\n💰 +{s} $\n⭐ +15 XP")
+
+# ============================================================
+#                       CRIME
+# ============================================================
+def cmd_steal(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u['stars'] >= 6: send(peer_id, "🚨 Розыск 6⭐! /hide"); return
+    if random.random() < 0.6:
+        loot = random.randint(20, 100); add_money(vk_id, loot); upd(vk_id, stars=min(u['stars'] + 1, 6)); add_xp(vk_id, 10)
+        text = f"🕵️ Кража\n{SEP}\n💰 +{loot} $\n🚨 {min(u['stars']+1, 6)} ⭐"
+    else:
+        upd(vk_id, stars=min(u['stars'] + 2, 6)); text = f"❌ Провал\n{SEP}\n🚨 {min(u['stars']+2, 6)} ⭐"
+    send(peer_id, text + process_death(vk_id))
+
+def cmd_hack(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u['stars'] >= 6: send(peer_id, "🚨 6⭐"); return
+    if random.random() < 0.4:
+        loot = random.randint(50, 200); add_money(vk_id, loot); upd(vk_id, stars=min(u['stars'] + 2, 6))
+        text = f"💻 Взлом\n{SEP}\n💰 +{loot} $\n🚨 {min(u['stars']+2, 6)} ⭐"
+    else:
+        upd(vk_id, stars=min(u['stars'] + 3, 6)); text = f"❌ Провал\n{SEP}\n🚨 {min(u['stars']+3, 6)} ⭐"
+    send(peer_id, text + process_death(vk_id))
+
+def cmd_rob(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u['stars'] >= 5: send(peer_id, "🚨 5+⭐"); return
+    if random.random() < 0.5:
+        loot = random.randint(100, 400); add_money(vk_id, loot); upd(vk_id, stars=min(u['stars'] + 2, 6))
+        text = f"🏪 Ограбление\n{SEP}\n💰 +{loot} $\n🚨 {min(u['stars']+2, 6)} ⭐"
+    else:
+        upd(vk_id, stars=min(u['stars'] + 3, 6)); text = f"❌ Провал\n{SEP}\n🚨 {min(u['stars']+3, 6)} ⭐"
+    send(peer_id, text + process_death(vk_id))
+
+def cmd_kill(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u['stars'] >= 6: send(peer_id, "🚨 6⭐"); return
+    if random.random() < 0.5:
+        upd(vk_id, stars=min(u['stars'] + 2, 6)); text = f"🔫 Убийство\n{SEP}\n🚨 +2 ⭐"
+    else:
+        upd(vk_id, health=max(0, u['health'] - 30), stars=min(u['stars'] + 1, 6)); text = f"💥 Ранен\n{SEP}\n❤️ -30 HP\n🚨 +1 ⭐"
+    send(peer_id, text + process_death(vk_id))
+
+def cmd_drugs(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u['stars'] >= 5: send(peer_id, "🚨 5+⭐"); return
+    if random.random() < 0.5:
+        loot = random.randint(200, 600); add_money(vk_id, loot); upd(vk_id, stars=min(u['stars'] + 2, 6))
+        text = f"💊 Наркотики\n{SEP}\n💰 +{loot} $\n🚨 {min(u['stars']+2, 6)} ⭐"
+    else:
+        upd(vk_id, stars=min(u['stars'] + 2, 6)); text = f"❌ Облава\n{SEP}\n🚨 +2 ⭐"
+    send(peer_id, text + process_death(vk_id))
+
+def cmd_atm_hack(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u['stars'] >= 5: send(peer_id, "🚨 5+⭐"); return
+    if random.random() < 0.35:
+        loot = random.randint(300, 900); add_money(vk_id, loot); upd(vk_id, stars=min(u['stars'] + 3, 6))
+        text = f"🏧 Банкомат\n{SEP}\n💰 +{loot} $\n🚨 {min(u['stars']+3, 6)} ⭐"
+    else:
+        upd(vk_id, stars=min(u['stars'] + 4, 6)); text = f"❌ Провал\n{SEP}\n🚨 {min(u['stars']+4, 6)} ⭐"
+    send(peer_id, text + process_death(vk_id))
+
+def cmd_bank_rob(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u['stars'] >= 6: send(peer_id, "🚨 6⭐"); return
+    if u['balance'] < 1000: send(peer_id, "❌ Подготовка 1000 $."); return
+    add_money(vk_id, -1000)
+    if random.random() < 0.3:
+        loot = random.randint(3000, 8000); add_money(vk_id, loot); upd(vk_id, stars=5)
+        text = f"🏦 ОГРАБЛЕНИЕ БАНКА!\n{SEP}\n💰 +{loot} $\n🚨 5 ⭐"
+    else:
+        upd(vk_id, stars=6, health=max(0, u['health'] - 50)); text = f"❌ Провал\n{SEP}\n🚨 6 ⭐\n❤️ -50 HP"
+        features.jail_sentence(vk_id)
+    send(peer_id, text + process_death(vk_id))
+
+def cmd_heist(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u['level'] < 5: send(peer_id, "❌ Нужен 5 ур."); return
+    if u['balance'] < 5000: send(peer_id, "❌ 5000 $."); return
+    add_money(vk_id, -5000)
+    if random.random() < 0.4:
+        loot = random.randint(10000, 25000); add_money(vk_id, loot); upd(vk_id, stars=6); add_xp(vk_id, 200)
+        text = f"💎 ОГРАБЛЕНИЕ!\n{SEP}\n💰 +{loot} $\n🚨 6 ⭐"
+    else:
+        upd(vk_id, stars=6, health=max(0, u['health'] - 80)); text = f"❌ Провал\n{SEP}\n🚨 6 ⭐\n❤️ -80 HP"
+        features.jail_sentence(vk_id)
+    send(peer_id, text + process_death(vk_id))
+
+# ============================================================
+#                       WANTED
+# ============================================================
+def cmd_wanted(vk_id, peer_id, args):
+    u = get_user(vk_id); stars = "⭐" * u['stars'] + "☆" * (6 - u['stars'])
+    send(peer_id, f"{frame('РОЗЫСК')}\n🚨 {stars}\n{SEP}\n💸 Штраф сдачи: {u['stars']*200} $\n🚔 /surrender — сдаться\n💰 /bribe <сумма> — подкупить\n🤫 /hide — спрятаться")
+
+def cmd_surrender(vk_id, peer_id, args):
+    u = get_user(vk_id); fine = u['stars'] * 200
+    if u['balance'] < fine: send(peer_id, f"❌ {fine} $."); return
+    upd(vk_id, balance=u['balance'] - fine, stars=0); send(peer_id, f"🚔 Сдался\n{SEP}\n💸 -{fine} $")
+
+def cmd_hide(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u['stars'] == 0: send(peer_id, "🤷 Ты не в розыске."); return
+    if random.random() < 0.7: upd(vk_id, stars=0); send(peer_id, "🤫 Спрятался\n🚨 Розыск сброшен")
+    else: upd(vk_id, stars=min(u['stars'] + 1, 6)); send(peer_id, f"❌ Нашли!\n🚨 {min(u['stars']+1, 6)} ⭐")
+
+def cmd_bribe(vk_id, peer_id, args):
+    if not args or not args[0].isdigit(): send(peer_id, "/bribe <сумма> (мин 500 $)"); return
+    s = int(args[0])
+    if s < 500: send(peer_id, "❌ Минимум 500 $."); return
+    u = get_user(vk_id)
+    if u['balance'] < s: send(peer_id, "❌ Мало денег."); return
+    if u['stars'] == 0: send(peer_id, "🤷 Не в розыске."); return
+    drop = max(1, s // 500); upd(vk_id, balance=u['balance'] - s, stars=max(0, u['stars'] - drop))
+    send(peer_id, f"💰 Подкуп\n{SEP}\n💸 -{s} $\n🚨 -{drop} ⭐")
+
+# ============================================================
+#                       HOSPITAL
+# ============================================================
+def cmd_hospital(vk_id, peer_id, args):
+    left = hospital_left(vk_id)
+    if left: send(peer_id, f"🏥 В больнице\n⏳ {left//60}м {left%60}с")
+    else: send(peer_id, "✅ Ты здоров.\n🏥 /heal — 50 $")
+
+def cmd_revive(vk_id, peer_id, args):
+    if not args: send(peer_id, "/revive <id>"); return
+    try: t = int(args[0].replace('id', '').strip())
+    except: send(peer_id, "❌ Неверный ID."); return
+    if not hospital_left(t): send(peer_id, "🤷 Не в больнице."); return
+    u = get_user(vk_id)
+    if u['balance'] < 500: send(peer_id, "❌ 500 $."); return
+    add_money(vk_id, -500); cur.execute("DELETE FROM hospital WHERE vk_id=?", (t,)); upd(t, health=100); conn.commit()
+    send(peer_id, f"✅ Воскресил {t}")
+
+# ============================================================
+#                       TRANSPORT
+# ============================================================
+def cmd_cars(vk_id, peer_id, args):
+    txt = f"{frame('МАШИНЫ')}\n"
+    for n, (p, s) in CARS.items(): txt += f"🚗 {n} — {p} $ (скорость {s})\n"
+    txt += "\n/buy_car <название>"; send(peer_id, txt)
+
+def cmd_buy_car(vk_id, peer_id, args):
+    if not args: send(peer_id, "/buy_car <n>"); return
+    n = ' '.join(args).lower()
+    if n not in CARS: send(peer_id, "❌ Нет."); return
+    p, _ = CARS[n]; u = get_user(vk_id)
+    if u['balance'] < p: send(peer_id, f"❌ {p} $."); return
+    cars = json.loads(u['cars'] or '[]'); cars.append(n)
+    upd(vk_id, balance=u['balance'] - p, cars=json.dumps(cars), car=n, car_fuel=100, car_health=100)
+    send(peer_id, f"✅ Куплена: {n}")
+
+def cmd_garage(vk_id, peer_id, args):
+    u = get_user(vk_id); cars = json.loads(u['cars'] or '[]')
+    if not cars: send(peer_id, "🅿️ Гараж пуст."); return
+    send(peer_id, f"{frame('ГАРАЖ')}\n" + "\n".join(f"🚗 {c}" for c in cars) + f"\n{SEP}\n⛽ {u['car_fuel']}/100 | 🔧 {u['car_health']}/100")
+
+def cmd_sell_car(vk_id, peer_id, args):
+    if not args: send(peer_id, "/sell_car <n>"); return
+    n = ' '.join(args).lower(); u = get_user(vk_id); cars = json.loads(u['cars'] or '[]')
+    if n not in cars: send(peer_id, "❌ Нет такой."); return
+    cars.remove(n); refund = CARS[n][0] // 2; add_money(vk_id, refund)
+    upd(vk_id, cars=json.dumps(cars), car=cars[-1] if cars else None); send(peer_id, f"💰 Продано за {refund} $")
+
+def cmd_race(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if not u['car']: send(peer_id, "❌ /cars"); return
+    if u['balance'] < 100: send(peer_id, "❌ 100 $."); return
+    add_money(vk_id, -100); sp = CARS.get(u['car'], (0, 1))[1]
+    if random.random() < 0.4 + sp * 0.1:
+        loot = 200 + sp * 150; add_money(vk_id, loot); add_xp(vk_id, 25)
+        send(peer_id, f"🏁 ПОБЕДА!\n{SEP}\n💰 +{loot} $")
+    else: send(peer_id, "🏁 Проиграл гонку.")
+
+def cmd_refuel(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if not u['car']: send(peer_id, "❌ Нет машины."); return
+    if u['balance'] < 50: send(peer_id, "❌ 50 $."); return
+    upd(vk_id, balance=u['balance'] - 50, car_fuel=100); send(peer_id, "⛽ Бак полный (100/100)")
+
+def cmd_repair(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if not u['car']: send(peer_id, "❌ Нет машины."); return
+    if u['balance'] < 500: send(peer_id, "❌ 500 $."); return
+    upd(vk_id, balance=u['balance'] - 500, car_health=100); send(peer_id, "🔧 Отремонтировано (100/100)")
+
+# ============================================================
+#                       REALTY
+# ============================================================
+def cmd_houses(vk_id, peer_id, args):
+    txt = f"{frame('ДОМА')}\n"
+    for n, (p, inc) in HOUSES.items(): txt += f"🏠 {n} — {p} $ (доход {inc}/ч)\n"
+    txt += "\n/buy_house <n>"; send(peer_id, txt)
+
+def cmd_buy_house(vk_id, peer_id, args):
+    if not args: send(peer_id, "/buy_house <n>"); return
+    n = ' '.join(args).lower()
+    if n not in HOUSES: send(peer_id, "❌ Нет."); return
+    p, _ = HOUSES[n]; u = get_user(vk_id)
+    if u['balance'] < p: send(peer_id, f"❌ {p} $."); return
+    upd(vk_id, balance=u['balance'] - p, house=n); send(peer_id, f"🏠 Куплен: {n}")
+
+def cmd_business(vk_id, peer_id, args):
+    txt = f"{frame('БИЗНЕС')}\n"
+    for n, (p, inc) in BUSINESSES.items(): txt += f"💼 {n} — {p} $ (доход {inc}/ч)\n"
+    txt += "\n/buy_business <n>"; send(peer_id, txt)
+
+def cmd_buy_business(vk_id, peer_id, args):
+    if not args: send(peer_id, "/buy_business <n>"); return
+    n = ' '.join(args).lower()
+    if n not in BUSINESSES: send(peer_id, "❌ Нет."); return
+    p, _ = BUSINESSES[n]; u = get_user(vk_id)
+    if u['balance'] < p: send(peer_id, f"❌ {p} $."); return
+    bs = json.loads(u['businesses'] or '[]'); bs.append(n)
+    upd(vk_id, balance=u['balance'] - p, businesses=json.dumps(bs)); send(peer_id, f"💼 Куплен бизнес: {n}")
+
+def cmd_collect(vk_id, peer_id, args):
+    u = get_user(vk_id); now = int(time.time())
+    if now - u['last_collect'] < 3600: left = 3600 - (now - u['last_collect']); send(peer_id, f"⏳ Доход через {left//60}м"); return
+    total = 0
+    if u['house']: total += HOUSES[u['house']][1]
+    for b in json.loads(u['businesses'] or '[]'): total += BUSINESSES[b][1]
+    if total == 0: send(peer_id, "❌ Нет недвижимости."); return
+    add_money(vk_id, total); upd(vk_id, last_collect=now); send(peer_id, f"💰 Собрано доходов\n{SEP}\n💵 +{total} $")
+
+# ============================================================
+#                       CLANS
+# ============================================================
+def cmd_clan(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if not u['clan']: send(peer_id, f"{frame('КЛАН')}\nТы без клана.\n{SEP}\n🔨 /clan_create <название> — 5000 $\n🚪 /clan_join <название>"); return
+    cur.execute("SELECT * FROM clans WHERE name=?", (u['clan'],)); c = cur.fetchone()
+    if not c: upd(vk_id, clan=None); send(peer_id, "❌ Клан удалён."); return
+    members = json.loads(c['members'])
+    send(peer_id, f"{frame('КЛАН')}\n👥 «{c['name']}»\n{SEP}\n👑 Лидер: id{c['leader_id']}\n👤 Участников: {len(members)}\n💰 Казна: {c['bank']} $\n🏆 Побед: {c['wars_won']}")
+
+def cmd_clan_create(vk_id, peer_id, args):
+    if not args: send(peer_id, "/clan_create <n>"); return
+    name = ' '.join(args)[:20]; u = get_user(vk_id)
+    if u['clan']: send(peer_id, "❌ Уже в клане."); return
+    if u['balance'] < 5000: send(peer_id, "❌ 5000 $."); return
+    cur.execute("SELECT name FROM clans WHERE name=?", (name,))
+    if cur.fetchone(): send(peer_id, "❌ Имя занято."); return
+    add_money(vk_id, -5000)
+    cur.execute("INSERT INTO clans (name,leader_id,members) VALUES (?,?,?)", (name, vk_id, json.dumps([vk_id])))
+    upd(vk_id, clan=name); conn.commit(); send(peer_id, f"👥 Клан «{name}» создан!")
+
+def cmd_clan_join(vk_id, peer_id, args):
+    if not args: send(peer_id, "/clan_join <n>"); return
+    name = ' '.join(args); u = get_user(vk_id)
+    if u['clan']: send(peer_id, "❌ Уже в клане."); return
+    cur.execute("SELECT members FROM clans WHERE name=?", (name,)); r = cur.fetchone()
+    if not r: send(peer_id, "❌ Клана нет."); return
+    m = json.loads(r[0]); m.append(vk_id)
+    cur.execute("UPDATE clans SET members=? WHERE name=?", (json.dumps(m), name))
+    upd(vk_id, clan=name); conn.commit(); send(peer_id, f"✅ Вступил в «{name}»")
+
+def cmd_clan_leave(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if not u['clan']: send(peer_id, "❌ Не в клане."); return
+    cur.execute("SELECT members FROM clans WHERE name=?", (u['clan'],)); m = json.loads(cur.fetchone()[0])
+    if vk_id in m: m.remove(vk_id)
+    cur.execute("UPDATE clans SET members=? WHERE name=?", (json.dumps(m), u['clan']))
+    upd(vk_id, clan=None); conn.commit(); send(peer_id, "🚪 Вышел из клана.")
+
+def cmd_clan_war(vk_id, peer_id, args):
+    if not args: send(peer_id, "/clan_war <название>"); return
+    n = ' '.join(args); u = get_user(vk_id)
+    if not u['clan']: send(peer_id, "❌ Нет клана."); return
+    cur.execute("SELECT members FROM clans WHERE name IN (?,?)", (u['clan'], n)); rs = cur.fetchall()
+    if len(rs) < 2: send(peer_id, "❌ Клана нет."); return
+    a, b = len(json.loads(rs[0][0])), len(json.loads(rs[1][0]))
+    if random.random() < a / (a + b):
+        cur.execute("UPDATE clans SET wars_won=wars_won+1 WHERE name=?", (u['clan'],)); conn.commit()
+        send(peer_id, f"🏆 «{u['clan']}» побеждает!")
+    else: send(peer_id, f"💀 «{n}» побеждает.")
+
+def cmd_clan_top(vk_id, peer_id, args):
+    cur.execute("SELECT name, bank, wars_won FROM clans ORDER BY wars_won DESC, bank DESC LIMIT 10")
+    rows = cur.fetchall()
+    if not rows: send(peer_id, "Пусто."); return
+    txt = f"{frame('ТОП КЛАНОВ')}\n"
+    for i, r in enumerate(rows, 1): txt += f"{i}. {r[0]} — {r[2]} побед, {r[1]} $\n"
+    send(peer_id, txt)
+
+def cmd_clan_chat(vk_id, peer_id, args):
+    if not args: send(peer_id, "/clan_chat <сообщение>"); return
+    u = get_user(vk_id)
+    if not u['clan']: send(peer_id, "❌ Нет клана."); return
+    msg = ' '.join(args); cur.execute("SELECT members FROM clans WHERE name=?", (u['clan'],))
+    for m in json.loads(cur.fetchone()[0]):
+        if m == vk_id: continue
+        try: vk.messages.send(peer_id=m, random_id=random.randint(1, 2**31 - 1), message=f"💬 [{u['clan']}] {u['nick']}: {msg}")
+        except: pass
+    send(peer_id, "✅ Отправлено клану.")
+
+def cmd_clan_kick(vk_id, peer_id, args):
+    if not args: send(peer_id, "/clan_kick <id>"); return
+    u = get_user(vk_id)
+    if not u['clan']: send(peer_id, "❌ Нет клана."); return
+    cur.execute("SELECT leader_id, members FROM clans WHERE name=?", (u['clan'],)); r = cur.fetchone()
+    if r[0] != vk_id: send(peer_id, "❌ Только лидер."); return
+    try: t = int(args[0].replace('id', '').strip())
+    except: send(peer_id, "❌ Неверный ID."); return
+    m = json.loads(r[1])
+    if t in m: m.remove(t)
+    cur.execute("UPDATE clans SET members=? WHERE name=?", (json.dumps(m), u['clan']))
+    upd(t, clan=None); conn.commit(); send(peer_id, f"✅ Кикнут {t}")
+
+# ============================================================
+#                       CASINO
+# ============================================================
+def cmd_casino(vk_id, peer_id, args): send(peer_id, f"{frame('КАЗИНО')}\n🎰 /slots <ставка>\n🎡 /roulette <ставка>\n🃏 /blackjack <ставка>\n🎟️ /lottery")
+
+def cmd_slots(vk_id, peer_id, args):
+    u = get_user(vk_id); bet = int(args[0]) if args and args[0].isdigit() else 100
+    if u['balance'] < bet: send(peer_id, "❌ Мало денег."); return
+    add_money(vk_id, -bet); s = [random.choice(['🍒', '🍋', '🍊', '💎', '7️⃣']) for _ in range(3)]
+    if s[0] == s[1] == s[2]:
+        win = bet * (10 if s[0] == '7️⃣' else 5); add_money(vk_id, win); send(peer_id, f"🎰 {' '.join(s)}\n{SEP}\n🎉 ДЖЕКПОТ +{win} $")
+    elif s[0] == s[1] or s[1] == s[2]:
+        add_money(vk_id, bet * 2); send(peer_id, f"🎰 {' '.join(s)}\n{SEP}\n✅ x2 (+{bet} $)")
+    else: send(peer_id, f"🎰 {' '.join(s)}\n{SEP}\n❌ -{bet} $")
+
+def cmd_roulette(vk_id, peer_id, args):
+    u = get_user(vk_id); bet = int(args[0]) if args and args[0].isdigit() else 100
+    if u['balance'] < bet: send(peer_id, "❌ Мало."); return
+    add_money(vk_id, -bet); n = random.randint(0, 36)
+    if n == 0: send(peer_id, f"🎡 0\n❌ -{bet} $")
+    elif n % 2 == 0: add_money(vk_id, bet * 2); send(peer_id, f"🎡 {n} (чёт)\n✅ +{bet} $")
+    else: send(peer_id, f"🎡 {n} (нечёт)\n❌ -{bet} $")
+
+def cmd_blackjack(vk_id, peer_id, args):
+    u = get_user(vk_id); bet = int(args[0]) if args and args[0].isdigit() else 100
+    if u['balance'] < bet: send(peer_id, "❌ Мало."); return
+    add_money(vk_id, -bet); you, dealer = random.randint(15, 21), random.randint(15, 21)
+    if you > dealer: add_money(vk_id, bet * 2); send(peer_id, f"🃏 Ты:{you} | Дилер:{dealer}\n✅ +{bet} $")
+    elif you == dealer: add_money(vk_id, bet); send(peer_id, f"🃏 Ничья ({you})")
+    else: send(peer_id, f"🃏 Ты:{you} | Дилер:{dealer}\n❌ -{bet} $")
+
+def cmd_lottery(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u['balance'] < 50: send(peer_id, "❌ 50 $."); return
+    add_money(vk_id, -50)
+    if random.random() < 0.05: add_money(vk_id, 10000); send(peer_id, "🎟️ ДЖЕКПОТ! +10000 $")
+    else: send(peer_id, "🎟️ Пусто. -50 $")
+
+# ============================================================
+#                       BANK
+# ============================================================
+def cmd_bank(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    send(peer_id, f"{frame('БАНК')}\n💵 Наличные: {u['balance']} $\n🏦 Вклад: {u['bank']} $\n{SEP}\n/deposit <сумма>\n/withdraw <сумма>\n/interest — 2% в сутки")
+
+def cmd_deposit(vk_id, peer_id, args):
+    if not args or not args[0].isdigit(): send(peer_id, "/deposit <сумма>"); return
+    s = int(args[0]); u = get_user(vk_id)
+    if u['balance'] < s: send(peer_id, "❌ Мало."); return
+    upd(vk_id, balance=u['balance'] - s, bank=u['bank'] + s); send(peer_id, f"✅ +{s} $ в банк")
+
+def cmd_withdraw(vk_id, peer_id, args):
+    if not args or not args[0].isdigit(): send(peer_id, "/withdraw <сумма>"); return
+    s = int(args[0]); u = get_user(vk_id)
+    if u['bank'] < s: send(peer_id, "❌ Мало в банке."); return
+    upd(vk_id, balance=u['balance'] + s, bank=u['bank'] - s); send(peer_id, f"✅ -{s} $ из банка")
+
+def cmd_interest(vk_id, peer_id, args):
+    u = get_user(vk_id); bonus = min(1000, int(u['bank'] * 0.02))
+    if bonus <= 0: send(peer_id, "❌ Нет вклада."); return
+    add_money(vk_id, bonus); send(peer_id, f"🏦 Проценты\n{SEP}\n💰 +{bonus} $ (2%)")
+
+# ============================================================
+#                       MARKET / STOCKS
+# ============================================================
+def cmd_market(vk_id, peer_id, args):
+    now = int(time.time()); cur.execute("SELECT item, price, updated_at FROM black_market")
+    txt = f"{frame('ЧЁРНЫЙ РЫНОК')}\n"
+    for it, p, ts in cur.fetchall():
+        if now - ts > 7200:
+            newp = max(10, int(p * random.uniform(0.7, 1.3))); cur.execute("UPDATE black_market SET price=?, updated_at=? WHERE item=?", (newp, now, it)); p = newp
+        txt += f"🕶️ {it} — {p} $\n"
+    conn.commit(); txt += "\n/buy_black <название>"; send(peer_id, txt)
+
+def cmd_buy_black(vk_id, peer_id, args):
+    if not args: send(peer_id, "/buy_black <n>"); return
+    n = ' '.join(args).lower(); cur.execute("SELECT price FROM black_market WHERE item=?", (n,)); r = cur.fetchone()
+    if not r: send(peer_id, "❌ Нет."); return
+    u = get_user(vk_id)
+    if u['balance'] < r[0]: send(peer_id, f"❌ {r[0]} $."); return
+    add_money(vk_id, -r[0])
+    if n in ('наркотики', 'отмычка'): upd(vk_id, reputation=u['reputation'] + 1)
+    else:
+        w = json.loads(u['weapons'] or '{}'); w[n] = w.get(n, 0) + 1; upd(vk_id, weapons=json.dumps(w))
+    send(peer_id, f"🕶️ Куплено: {n}")
+
+def cmd_sell_drugs(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u['reputation'] < 1: send(peer_id, "❌ Нет товара."); return
+    cur.execute("SELECT price FROM black_market WHERE item='наркотики'")
+    profit = int(cur.fetchone()[0] * random.uniform(1.0, 1.8)); add_money(vk_id, profit)
+    upd(vk_id, reputation=u['reputation'] - 1); send(peer_id, f"💰 Продал\n{SEP}\n+{profit} $")
+
+def cmd_stocks(vk_id, peer_id, args):
+    now = int(time.time()); cur.execute("SELECT ticker, price, updated_at FROM stock_prices")
+    txt = f"{frame('АКЦИИ')}\n"
+    for t, p, ts in cur.fetchall():
+        if now - ts > 1800:
+            newp = max(10, p * random.uniform(0.8, 1.2)); cur.execute("UPDATE stock_prices SET price=?, updated_at=? WHERE ticker=?", (newp, now, t)); p = newp
+        cur.execute("SELECT amount FROM stock_holdings WHERE vk_id=? AND ticker=?", (vk_id, t)); r = cur.fetchone()
+        txt += f"📈 {t} — {p:.0f} $ (у тебя: {r[0] if r else 0})\n"
+    conn.commit(); txt += "\n/stock_buy <ticker> <n>\n/stock_sell <ticker> <n>"; send(peer_id, txt)
+
+def cmd_stock_buy(vk_id, peer_id, args):
+    if len(args) < 2 or not args[1].isdigit(): send(peer_id, "/stock_buy <ticker> <n>"); return
+    t = args[0].upper(); n = int(args[1]); cur.execute("SELECT price FROM stock_prices WHERE ticker=?", (t,)); r = cur.fetchone()
+    if not r: send(peer_id, "❌ Нет тикера."); return
+    cost = int(r[0] * n); u = get_user(vk_id)
+    if u['balance'] < cost: send(peer_id, f"❌ {cost} $."); return
+    add_money(vk_id, -cost)
+    cur.execute("INSERT OR IGNORE INTO stock_holdings (vk_id,ticker,amount) VALUES (?,?,0)", (vk_id, t))
+    cur.execute("UPDATE stock_holdings SET amount=amount+? WHERE vk_id=? AND ticker=?", (n, vk_id, t))
+    conn.commit(); send(peer_id, f"📈 Куплено {n}×{t} за {cost} $")
+
+def cmd_stock_sell(vk_id, peer_id, args):
+    if len(args) < 2 or not args[1].isdigit(): send(peer_id, "/stock_sell <ticker> <n>"); return
+    t = args[0].upper(); n = int(args[1])
+    cur.execute("SELECT amount FROM stock_holdings WHERE vk_id=? AND ticker=?", (vk_id, t)); r = cur.fetchone()
+    if not r or r[0] < n: send(peer_id, "❌ Мало акций."); return
+    cur.execute("SELECT price FROM stock_prices WHERE ticker=?", (t,)); income = int(cur.fetchone()[0] * n)
+    add_money(vk_id, income); cur.execute("UPDATE stock_holdings SET amount=amount-? WHERE vk_id=? AND ticker=?", (n, vk_id, t))
+    conn.commit(); send(peer_id, f"💵 Продано {n}×{t} за {income} $")
+
+# ============================================================
+#                       QUESTS
+# ============================================================
+def cmd_quests(vk_id, peer_id, args):
+    q, p, c = get_quests(vk_id); txt = f"{frame('КВЕСТЫ')}\n"
+    for i, item in enumerate(q, 1):
+        mark = "✅" if (i - 1) in c else ("🎁" if p[i - 1] >= item[2] else "⬜")
+        txt += f"{mark} {item[1]}\n   {p[i-1]}/{item[2]} — {item[3]} $ +{item[4]} XP\n"
+    txt += "\n/claim_quest <1-3>"; send(peer_id, txt)
+
+def cmd_claim_quest(vk_id, peer_id, args):
+    if not args or not args[0].isdigit(): send(peer_id, "/claim_quest <1-3>"); return
+    i = int(args[0]) - 1; q, p, c = get_quests(vk_id)
+    if i < 0 or i >= len(q): send(peer_id, "❌ Неверный номер."); return
+    if i in c: send(peer_id, "❌ Уже забрано."); return
+    item = q[i]
+    if p[i] < item[2]: send(peer_id, f"❌ Не выполнено ({p[i]}/{item[2]})."); return
+    c.add(i); cur.execute("UPDATE daily_quests SET claimed=? WHERE vk_id=? AND date=?", (json.dumps(list(c)), vk_id, datetime.date.today().isoformat()))
+    add_money(vk_id, item[3]); u = get_user(vk_id); upd(vk_id, xp=u['xp'] + item[4]); conn.commit()
+    send(peer_id, f"🎁 Награда\n{SEP}\n💰 +{item[3]} $\n⭐ +{item[4]} XP")
+
+# ============================================================
+#                       ACHIEVEMENTS
+# ============================================================
+ACHIEVEMENTS = {'first_crime': 'Первая кража', 'first_kill': 'Первое убийство', 'millionaire': 'Миллионер', 'bank_robber': 'Грабитель банка', 'heist_master': 'Мастер ограблений', 'clan_leader': 'Лидер клана', 'lvl_10': '10 уровень', 'lvl_25': '25 уровень', 'lvl_50': '50 уровень', 'wanted_6': '6 звёзд розыска', 'married': 'Женат/Замужем'}
+
+def cmd_achievements(vk_id, peer_id, args):
+    cur.execute("SELECT ach_id FROM achievements WHERE vk_id=?", (vk_id,)); unlocked = {r[0] for r in cur.fetchall()}
+    txt = f"{frame('ДОСТИЖЕНИЯ')}\nОткрыто: {len(unlocked)}/{len(ACHIEVEMENTS)}\n{SEP}\n"
+    for aid, name in ACHIEVEMENTS.items():
+        mark = "✅" if aid in unlocked else "⬜"; txt += f"{mark} {name}\n"
+    send(peer_id, txt)
+
+# ============================================================
+#                       DUELS
+# ============================================================
+PENDING_DUELS = {}
+
+def cmd_duel(vk_id, peer_id, args):
+    if len(args) < 2 or not args[1].isdigit(): send(peer_id, "/duel <id> <ставка>"); return
+    try: target = int(args[0].replace('id', '').strip())
+    except: send(peer_id, "❌ Неверный ID."); return
+    bet = int(args[1])
+    if target == vk_id: send(peer_id, "❌ Нельзя с собой."); return
+    u, t = get_user(vk_id), get_user(target)
+    if u['balance'] < bet: send(peer_id, "❌ Мало денег."); return
+    if t['balance'] < bet: send(peer_id, "❌ У цели мало денег."); return
+    if target in PENDING_DUELS: send(peer_id, "❌ Уже есть вызов."); return
+    PENDING_DUELS[target] = (vk_id, bet, int(time.time()))
+    send(peer_id, f"⚔️ Вызов отправлен {t['nick']}\n💰 Ставка: {bet} $")
+    try: vk.messages.send(peer_id=target, random_id=random.randint(1, 2**31 - 1), message=f"⚔️ {u['nick']} вызывает на дуэль!\n💰 Ставка: {bet} $\n\n/duel_accept\n/duel_decline")
+    except: pass
+
+def cmd_duel_accept(vk_id, peer_id, args):
+    if vk_id not in PENDING_DUELS: send(peer_id, "❌ Нет вызовов."); return
+    challenger, bet, ts = PENDING_DUELS.pop(vk_id)
+    if time.time() - ts > 60: send(peer_id, "❌ Вызов истёк."); return
+    u, t = get_user(vk_id), get_user(challenger)
+    def power(x):
+        w = json.loads(x['weapons'] or '{}')
+        wp = sum({'пистолет': 5, 'smg': 10, 'дробовик': 15, 'винтовка': 20, 'рпг': 30}.get(k, 0) * v for k, v in w.items())
+        return x['health'] + x['armor'] + wp + x['level'] * 2 + random.randint(0, 40)
+    if power(u) >= power(t):
+        add_money(challenger, -bet); add_money(vk_id, bet); upd(challenger, health=max(0, t['health'] - 30))
+        send(peer_id, f"🏆 Победа над {t['nick']}\n💰 +{bet} $")
+        try: vk.messages.send(peer_id=challenger, random_id=random.randint(1, 2**31 - 1), message=f"💀 Проиграл дуэль {u['nick']}\n💰 -{bet} $")
+        except: pass
+    else:
+        add_money(vk_id, -bet); add_money(challenger, bet); upd(vk_id, health=max(0, u['health'] - 30))
+        send(peer_id, f"💀 Проиграл {t['nick']}\n💰 -{bet} $")
+
+def cmd_duel_decline(vk_id, peer_id, args):
+    if vk_id in PENDING_DUELS: del PENDING_DUELS[vk_id]
+    send(peer_id, "🚫 Вызов отклонён.")
+
+# ============================================================
+#                       STORY
+# ============================================================
+def check_mandatory(vk_id):
+    cur.execute("SELECT COUNT(*) FROM story_progress WHERE vk_id=? AND completed=1", (vk_id,))
+    return cur.fetchone()[0] >= len(MANDATORY_START)
+
+def cmd_story(vk_id, peer_id, args):
+    if not game_open() and not has_test(vk_id) and not is_owner(vk_id): send(peer_id, "🔒 После релиза."); return
+    txt = f"{frame('СЮЖЕТ')}\n"
+    for c, d in STORY.items(): txt += f"📖 {d['title']}\n📍 {d['location']}\n🎯 {len(d['missions'])} миссий\n{SEP}\n"
+    txt += "/story_chapter <1-5>"; send(peer_id, txt)
+
+def cmd_story_chapter(vk_id, peer_id, args):
+    if not game_open() and not has_test(vk_id) and not is_owner(vk_id): send(peer_id, "🔒"); return
+    if not args: send(peer_id, "/story_chapter <1-5>"); return
+    c = args[0]
+    if c not in STORY: send(peer_id, "❌ 1-5."); return
+    d = STORY[c]; cur.execute("SELECT mission_id, completed FROM story_progress WHERE vk_id=?", (vk_id,)); done = dict(cur.fetchall())
+    txt = f"{frame(d['title'][:22])}\n📍 {d['location']}\n{SEP}\n"
+    for m in d['missions']:
+        mark = "✅" if done.get(m['id']) else "⬜"; txt += f"{mark} {m['id']} — {m['name']}\n"
+    txt += "\n/mission <id>"; send(peer_id, txt)
+
+def cmd_mission(vk_id, peer_id, args):
+    if not game_open() and not has_test(vk_id) and not is_owner(vk_id): send(peer_id, "🔒"); return
+    if not args: send(peer_id, "/mission <id>"); return
+    mid = args[0]; found = None
+    for c, d in STORY.items():
+        for m in d['missions']:
+            if m['id'] == mid: found = (d, m); break
+        if found: break
+    if not found: send(peer_id, "❌ Не найдено."); return
+    d, m = found
+    if not check_mandatory(vk_id) and mid not in MANDATORY_START:
+        send(peer_id, "⚠️ Сначала стартовые:\n" + "\n".join("/mission " + x for x in MANDATORY_START)); return
+    idx = d['missions'].index(m)
+    if idx > 0:
+        prev = d['missions'][idx - 1]['id']; cur.execute("SELECT completed FROM story_progress WHERE vk_id=? AND mission_id=?", (vk_id, prev)); r = cur.fetchone()
+        if not r or not r[0]: send(peer_id, f"⚠️ Сначала /mission {prev}"); return
+    cur.execute("INSERT OR REPLACE INTO story_progress (vk_id,mission_id,completed,completed_at) VALUES (?,?,1,?)", (vk_id, mid, int(time.time())))
+    conn.commit(); add_money(vk_id, 200); add_xp(vk_id, 50)
+    send(peer_id, f"✅ Миссия выполнена\n{SEP}\n📖 {m['name']}\n💰 +200 $\n⭐ +50 XP")
+
+def cmd_story_progress(vk_id, peer_id, args):
+    cur.execute("SELECT COUNT(*) FROM story_progress WHERE vk_id=? AND completed=1", (vk_id,)); done = cur.fetchone()[0]
+    total = sum(len(d['missions']) for d in STORY.values())
+    send(peer_id, f"📊 Сюжет\n{SEP}\n[{bar(done, total, 15)}]\n{done}/{total} миссий")
+
+# ============================================================
+#                       MAP / WEATHER
+# ============================================================
+def cmd_map(vk_id, peer_id, args):
+    if not game_open() and not has_test(vk_id) and not is_owner(vk_id): send(peer_id, "🔒"); return
+    cur.execute("SELECT location, district FROM player_location WHERE vk_id=?", (vk_id,)); r = cur.fetchone()
+    loc, dist = (r[0], r[1]) if r else ("Хэмлет", "Мариана")
+    txt = f"{frame('КАРТА')}\n📍 Ты здесь: {loc} ({dist})\n{SEP}\n"
+    for d, locs in DISTRICTS.items(): txt += f"🏙️ {d}: {', '.join(locs[:3])}...\n"
+    txt += "\n/travel <локация>"; send(peer_id, txt)
+
+def cmd_travel(vk_id, peer_id, args):
+    if not game_open() and not has_test(vk_id) and not is_owner(vk_id): send(peer_id, "🔒"); return
+    if not args: send(peer_id, "/travel <локация>"); return
+    dest = ' '.join(args).title(); fd = None
+    for d, locs in DISTRICTS.items():
+        if dest in locs or dest == d: fd = d; break
+    if not fd: send(peer_id, "❌ Не найдено. /map"); return
+    cur.execute("INSERT OR REPLACE INTO player_location (vk_id,location,district) VALUES (?,?,?)", (vk_id, dest, fd))
+    conn.commit(); send(peer_id, f"🚗 Прибытие\n{SEP}\n📍 {dest} ({fd})\n{LOCATION_DESC.get(dest, '')}\n🌦 {get_weather_text()}")
+
+def cmd_weather(vk_id, peer_id, args):
+    if not game_open() and not has_test(vk_id) and not is_owner(vk_id): send(peer_id, "🔒"); return
+    cur.execute("SELECT location FROM player_location WHERE vk_id=?", (vk_id,)); r = cur.fetchone()
+    loc = r[0] if r else "Леонида"
+    send(peer_id, f"🌦 Погода в {loc}\n{SEP}\n{get_weather_text()}")
+
+# ============================================================
+#                       PLAY
+# ============================================================
+def cmd_play(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if not (has_test(vk_id) or is_owner(vk_id)):
+        if not game_open(): send(peer_id, f"🔒 Закрыто\n📅 {release_date() or 'дата не назначена'}"); return
+        if not (u['ps5'] and u['psn_registered'] and u['gta6_bought']): send(peer_id, "❌ Нужны: PS5 + PSN + GTA 6"); return
+    if not check_mandatory(vk_id):
+        send(peer_id, "⚠️ Сначала стартовые миссии:\n" + "\n".join("/mission " + x for x in MANDATORY_START)); return
+    tag = " 🧪 ТЕСТ" if has_test(vk_id) and not game_open() else ""
+    send(peer_id, f"{frame('ИГРА' + tag)}\nВыбирай действие:", kb_game())
+
+def cmd_heal(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u['balance'] < 50: send(peer_id, "❌ 50 $."); return
+    upd(vk_id, balance=u['balance'] - 50, health=100); send(peer_id, "🏥 HP восстановлено (100/100)")
+
+# ============================================================
+#                       ADMIN
+# ============================================================
+def cmd_staff(vk_id, peer_id, args):
+    cur.execute("SELECT nick, role, vk_id, rank, test_access FROM users WHERE role!='Игрок' OR rank>0 ORDER BY rank DESC")
+    rows = cur.fetchall()
+    if not rows: send(peer_id, "🤷 Администрации нет."); return
+    txt = f"{frame('СОСТАВ')}\n"
+    for r in rows:
+        mark = "🧪" if r['rank'] >= 20 else "  "; t = " [ТЕСТ]" if r['test_access'] else ""
+        txt += f"• {r['nick']} — {r['role']} (должность {r['rank']}) {mark}{t}\n"
+    send(peer_id, txt)
+
+def cmd_roles(vk_id, peer_id, args): send(peer_id, f"{frame('РОЛИ')}\n👤 Игрок\n🛡 Модератор\n🛠 Администратор\n👑 Владелец")
+
+def cmd_set_role(vk_id, peer_id, args):
+    if not is_owner(vk_id): send(peer_id, "⛔ Только владелец."); return
+    if len(args) < 2: send(peer_id, "/set_role <id> <роль>"); return
+    try: t = int(args[0].replace('id', '').strip())
+    except: send(peer_id, "❌ ID."); return
+    role = ' '.join(args[1:])
+    if role not in ['Игрок', 'Модератор', 'Администратор', 'Владелец']: send(peer_id, "❌ Неверная роль."); return
+    get_user(t); upd(t, role=role); send(peer_id, f"✅ {t} → {role}")
+
+def cmd_set_rank(vk_id, peer_id, args):
+    if not is_owner(vk_id): send(peer_id, "⛔ Только владелец."); return
+    if len(args) < 2 or not args[1].lstrip('-').isdigit(): send(peer_id, "/set_rank <id> <0-100>"); return
+    try: t = int(args[0].replace('id', '').strip())
+    except: send(peer_id, "❌ ID."); return
+    rk = int(args[1])
+    if not 0 <= rk <= 100: send(peer_id, "❌ 0-100."); return
+    get_user(t); upd(t, rank=rk)
+    note = " ✅ может выдавать тест" if can_grant_test_rank(rk) else " ❌"
+    send(peer_id, f"✅ {t} → должность {rk}\n🎖 {get_rank_title(rk)}{note}")
+
+def cmd_grant_test(vk_id, peer_id, args):
+    if not (is_owner(vk_id) or can_grant_test_rank(get_rank(vk_id))): send(peer_id, "⛔ Нужна должность 20–100."); return
+    if not args: send(peer_id, "/grant_test <id>"); return
+    try: t = int(args[0].replace('id', '').strip())
+    except: send(peer_id, "❌ ID."); return
+    get_user(t); upd(t, test_access=1, test_granted_by=vk_id, test_granted_at=int(time.time()))
+    send(peer_id, f"🧪 Тест-доступ выдан {t}")
+
+def cmd_revoke_test(vk_id, peer_id, args):
+    if not (is_owner(vk_id) or can_grant_test_rank(get_rank(vk_id))): send(peer_id, "⛔"); return
+    if not args: send(peer_id, "/revoke_test <id>"); return
+    try: t = int(args[0].replace('id', '').strip())
+    except: send(peer_id, "❌ ID."); return
+    upd(t, test_access=0, test_granted_by=0, test_granted_at=0); send(peer_id, f"✅ Отозван у {t}")
+
+def cmd_test_list(vk_id, peer_id, args):
+    cur.execute("SELECT vk_id, nick, test_granted_by, test_granted_at FROM users WHERE test_access=1 ORDER BY test_granted_at DESC")
+    rows = cur.fetchall()
+    if not rows: send(peer_id, "🧪 Нет тестеров."); return
+    txt = f"{frame('ТЕСТЕРЫ')}\n"
+    for r in rows:
+        ts = datetime.datetime.fromtimestamp(r['test_granted_at']).strftime('%d.%m %H:%M') if r['test_granted_at'] else "—"
+        txt += f"• {r['nick']} (id{r['vk_id']}) — {ts}\n"
+    send(peer_id, txt)
+
+def cmd_test_access(vk_id, peer_id, args):
+    u = get_user(vk_id)
+    if u.get('test_access'):
+        ts = datetime.datetime.fromtimestamp(u['test_granted_at']).strftime('%d.%m %H:%M') if u['test_granted_at'] else "—"
+        send(peer_id, f"🧪 ✅ Активен\nВыдал: id{u['test_granted_by']}\nКогда: {ts}")
+    else: send(peer_id, "🧪 ❌ Нет тест-доступа.")
+
+def cmd_set_release(vk_id, peer_id, args):
+    if not is_owner(vk_id): send(peer_id, "⛔"); return
+    if not args: send(peer_id, "/set_release <дата>"); return
+    date = ' '.join(args); cur.execute("UPDATE settings SET value=? WHERE key='release_date'", (date,)); conn.commit()
+    send(peer_id, f"✅ Дата релиза: {date}")
+
+def cmd_open_game(vk_id, peer_id, args):
+    if not is_owner(vk_id): send(peer_id, "⛔"); return
+    cur.execute("UPDATE settings SET value='1' WHERE key='game_open'"); conn.commit(); send(peer_id, "🎉 GTA 6 ОТКРЫТА!")
+
+def cmd_close_game(vk_id, peer_id, args):
+    if not is_owner(vk_id): send(peer_id, "⛔"); return
+    cur.execute("UPDATE settings SET value='0' WHERE key='game_open'"); conn.commit(); send(peer_id, "🔒 GTA 6 ЗАКРЫТА")
+
+def cmd_give_money(vk_id, peer_id, args):
+    if not is_owner(vk_id): send(peer_id, "⛔"); return
+    if len(args) < 2: send(peer_id, "/give_money <id> <сумма>"); return
+    try: t = int(args[0].replace('id', '').strip())
+    except: send(peer_id, "❌ ID."); return
+    s = int(args[1]); get_user(t); add_money(t, s); send(peer_id, f"✅ +{s} $ → {t}")
+
+def cmd_ban(vk_id, peer_id, args):
+    if not is_owner(vk_id): send(peer_id, "⛔"); return
+    if not args: send(peer_id, "/ban <id> [причина]"); return
+    try: t = int(args[0].replace('id', '').strip())
+    except: send(peer_id, "❌ ID."); return
+    reason = ' '.join(args[1:]) or 'без причины'
+    cur.execute("INSERT OR REPLACE INTO bans (vk_id,reason,ts) VALUES (?,?,?)", (t, reason, int(time.time())))
+    conn.commit(); send(peer_id, f"⛔ {t} забанен: {reason}")
+
+def cmd_mute_admin(vk_id, peer_id, args):
+    if not is_owner(vk_id): send(peer_id, "⛔"); return
+    if len(args) < 2 or not args[1].isdigit(): send(peer_id, "/mute_admin <id> <мин>"); return
+    try: t = int(args[0].replace('id', '').strip())
+    except: send(peer_id, "❌ ID."); return
+    m = int(args[1]); cur.execute("INSERT OR REPLACE INTO mute (vk_id, until) VALUES (?,?)", (t, int(time.time()) + m * 60))
+    conn.commit(); send(peer_id, f"🔇 {t} замучен на {m} мин.")
+
+# ============================================================
+#                       DISPATCH
+# ============================================================
+COMMANDS = {
+    'start': cmd_start, 'help': cmd_help, 'profile': cmd_profile, 'nick': cmd_nick,
+    'daily': cmd_daily, 'top': cmd_top, 'release': cmd_release, 'time': cmd_time,
+    'shop': cmd_shop, 'buy_ps5': cmd_buy_ps5, 'register_psn': cmd_register_psn, 'buy_gta6': cmd_buy_gta6,
+    'weapons': cmd_weapons, 'buy_weapon': cmd_buy_weapon, 'food': cmd_food, 'buy_food': cmd_buy_food, 'feed': cmd_feed, 'armor': cmd_armor,
+    'jobs': cmd_jobs, 'job': cmd_job, 'work': cmd_work,
+    'steal': cmd_steal, 'hack': cmd_hack, 'rob': cmd_rob, 'kill': cmd_kill, 'drugs': cmd_drugs, 'atm_hack': cmd_atm_hack, 'bank_rob': cmd_bank_rob, 'heist': cmd_heist,
+    'wanted': cmd_wanted, 'surrender': cmd_surrender, 'hide': cmd_hide, 'bribe': cmd_bribe,
+    'hospital': cmd_hospital, 'revive': cmd_revive,
+    'cars': cmd_cars, 'buy_car': cmd_buy_car, 'garage': cmd_garage, 'sell_car': cmd_sell_car, 'race': cmd_race, 'refuel': cmd_refuel, 'repair': cmd_repair,
+    'houses': cmd_houses, 'buy_house': cmd_buy_house, 'business': cmd_business, 'buy_business': cmd_buy_business, 'collect': cmd_collect,
+    'clan': cmd_clan, 'clan_create': cmd_clan_create, 'clan_join': cmd_clan_join, 'clan_leave': cmd_clan_leave, 'clan_war': cmd_clan_war, 'clan_top': cmd_clan_top, 'clan_chat': cmd_clan_chat, 'clan_kick': cmd_clan_kick,
+    'casino': cmd_casino, 'slots': cmd_slots, 'roulette': cmd_roulette, 'blackjack': cmd_blackjack, 'lottery': cmd_lottery,
+    'bank': cmd_bank, 'deposit': cmd_deposit, 'withdraw': cmd_withdraw, 'interest': cmd_interest,
+    'market': cmd_market, 'buy_black': cmd_buy_black, 'sell_drugs': cmd_sell_drugs,
+    'stocks': cmd_stocks, 'stock_buy': cmd_stock_buy, 'stock_sell': cmd_stock_sell,
+    'quests': cmd_quests, 'claim_quest': cmd_claim_quest, 'achievements': cmd_achievements,
+    'duel': cmd_duel, 'duel_accept': cmd_duel_accept, 'duel_decline': cmd_duel_decline,
+    'story': cmd_story, 'story_chapter': cmd_story_chapter, 'mission': cmd_mission, 'story_progress': cmd_story_progress,
+    'map': cmd_map, 'travel': cmd_travel, 'weather': cmd_weather,
+    'play': cmd_play, 'heal': cmd_heal,
+    'staff': cmd_staff, 'roles': cmd_roles, 'set_role': cmd_set_role, 'set_rank': cmd_set_rank,
+    'grant_test': cmd_grant_test, 'revoke_test': cmd_revoke_test, 'test_list': cmd_test_list, 'test_access': cmd_test_access,
+    'set_release': cmd_set_release, 'open_game': cmd_open_game, 'close_game': cmd_close_game,
+    'give_money': cmd_give_money, 'ban': cmd_ban, 'mute_admin': cmd_mute_admin,
+}
+COMMANDS.update(features.COMMANDS_FEATURES)
+
+PRE_RELEASE_COMMANDS = {
+    'start', 'help', 'profile', 'nick', 'release', 'buy_ps5', 'register_psn', 'buy_gta6', 'shop',
+    'staff', 'roles', 'set_role', 'set_rank', 'grant_test', 'revoke_test', 'test_list', 'test_access',
+    'set_release', 'open_game', 'close_game', 'give_money', 'ban', 'mute_admin', 'time', 'achievements',
+}
+
+def is_command_allowed(vk_id, cmd):
+    if is_owner(vk_id) or has_test(vk_id): return True
+    if cmd in PRE_RELEASE_COMMANDS: return True
+    return game_open()
+
+GAME_ACTIONS_TO_QUEST = {'steal': 'steal', 'hack': 'hack', 'work': 'work', 'rob': 'rob', 'race': 'race', 'feed': 'feed', 'kill': 'kill', 'slots': 'slots', 'bank_rob': 'heist', 'heist': 'heist'}
+
+def dispatch(user_id, peer_id, text):
+    text = (text or '').strip()
+    if not text: return
+    is_chat = peer_id >= 2000000000
     if text in BUTTON_MAP: text = BUTTON_MAP[text]
-    if not text.startswith('/'):
-        send(peer_id, "Неизвестно. /help"); return
+    elif not text.startswith('/'):
+        if is_chat: return
+        send(peer_id, "🤔 Неизвестная команда. /help"); return
+    if is_banned(user_id): return
+    if is_muted(user_id): return
 
     parts = text[1:].split()
+    if not parts: return
     cmd = parts[0].lower(); args = parts[1:]
-
-    sec, _ = hospital_check(vk_id)
-    if sec and cmd not in ('hospital','revive','help','start'):
-        send(peer_id, f"🏥 {sec//60}м {sec%60}с. /hospital"); return
-
     handler = COMMANDS.get(cmd)
     if not handler:
-        send(peer_id, f"❌ /{cmd}. /help"); return
+        if is_chat: return
+        send(peer_id, f"❌ /{cmd} не найдена. /help"); return
 
-    if not is_command_allowed(vk_id, cmd):
-        send(peer_id, f"🔒 /{cmd} до открытия.\n{get_release_date() or ''}"); return
+    left = hospital_left(user_id)
+    if left:
+        cur.execute("SELECT reason FROM hospital WHERE vk_id=?", (user_id,))
+        r = cur.fetchone()
+        if r and r[0] == 'тюрьма':
+            if cmd not in ('jail', 'escape', 'bail', 'help', 'start'):
+                send(peer_id, f"🚔 Ты в тюрьме. Осталось: {left//60}м {left%60}с\n/escape или /bail"); return
+        else:
+            if cmd not in ('hospital', 'revive', 'help', 'start'):
+                send(peer_id, f"🏥 Больница: {left//60}м {left%60}с"); return
+
+    if not is_command_allowed(user_id, cmd):
+        send(peer_id, f"🔒 /{cmd} недоступна до релиза.\n📅 {release_date() or '—'}"); return
+
+    cost = features.ENERGY_COST.get(cmd, 0)
+    if cost > 0 and not features.spend_energy(user_id, cost):
+        send(peer_id, f"⚡ Мало энергии! Нужно {cost}.\n/rest или /drink"); return
 
     try:
         sig = inspect.signature(handler).parameters
-        if len(sig) >= 5:
-            handler(vk_id, peer_id, args, send, is_owner(vk_id), has_test_access(vk_id))
-        else:
-            handler(vk_id, peer_id, args)
+        if len(sig) >= 5: handler(user_id, peer_id, args, send, is_owner, has_test)
+        else: handler(user_id, peer_id, args)
     except Exception as e:
-        print(f"[ERR] /{cmd}: {e}")
-        send(peer_id, f"⚠️ {e}")
+        print(f"[ERR /{cmd}] {e}")
+        if not is_chat: send(peer_id, "⚠️ Ошибка выполнения.")
 
-    if cmd in GAME_ACTIONS_TO_QUEST:
-        progress_quest(vk_id, GAME_ACTIONS_TO_QUEST[cmd])
-    if cmd in CRIME_ACTIONS:
-        police_raid(vk_id, peer_id, send)
+    if cmd in GAME_ACTIONS_TO_QUEST: progress_quest(user_id, GAME_ACTIONS_TO_QUEST[cmd])
 
-# ---------- START ----------
-print("[BOT] Запуск...")
+# ============================================================
+#                       MAIN
+# ============================================================
+print("[BOT] GTA VI bot запущен.")
+print(f"[BOT] GROUP={GROUP_ID} OWNER={OWNER_ID}")
+if not TOKEN:
+    print("[BOT] ❌ TOKEN не задан!")
+    raise SystemExit(1)
+features.start_events()
 for event in longpoll.listen():
     if event.type == VkEventType.MESSAGE_NEW and event.to_me:
-        dispatch(event.user_id, event.peer_id, event.text)
+        try: dispatch(event.user_id, event.peer_id, event.text)
+        except Exception as e: print(f"[DISPATCH ERR] {e}")
