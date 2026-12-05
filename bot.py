@@ -2005,11 +2005,7 @@ def dispatch(user_id, peer_id, text, reply_id=None):
     if text in BUTTON_MAP:
         text = BUTTON_MAP[text]
     elif not text.startswith('/'):
-        # В личке подсказываем, в беседе молчим
-        if is_chat:
-            return
-        send(peer_id, "🤔 Используй /help, чтобы увидеть команды.")
-        return
+        return  # Бот молчит на обычный текст в любых чатах
 
     if is_banned(user_id):
         return
@@ -2024,10 +2020,7 @@ def dispatch(user_id, peer_id, text, reply_id=None):
 
     handler = COMMANDS.get(cmd)
     if not handler:
-        if is_chat:
-            return
-        send(peer_id, f"❌ Команда /{cmd} не найдена.\n/help — список команд")
-        return
+        return  # Бот молчит, если не знает такую команду (без ошибок)
 
     # Проверка тюрьмы/больницы
     left, reason = hospital_left(user_id)
@@ -2093,7 +2086,8 @@ if not TOKEN:
 features.start_events()
 
 for event in longpoll.listen():
-    if event.type == VkEventType.MESSAGE_NEW and event.to_me:
+    # УБРАНО 'and event.to_me' — теперь бот слышит ВСЕ сообщения в беседах
+    if event.type == VkEventType.MESSAGE_NEW:
         reply_id = None
         rm = getattr(event, 'reply_message', None)
         if rm:
