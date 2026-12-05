@@ -1,6 +1,6 @@
 import random, json, time, datetime, inspect
 import vk_api
-from vk_api.longpoll import VkLongPoll, VkEventType
+from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 from database import conn, cur
 from config import TOKEN, GROUP_ID, OWNER_ID
@@ -12,7 +12,8 @@ import features
 
 vk_session = vk_api.VkApi(token=TOKEN)
 vk = vk_session.get_api()
-longpoll = VkLongPoll(vk_session)
+# ВАЖНО: Используем VkBotLongPoll для работы в беседах
+longpoll = VkBotLongPoll(vk_session, GROUP_ID)
 
 # ============================================================
 #                       КОНТЕКСТ REPLY
@@ -2085,17 +2086,20 @@ if not TOKEN:
 
 features.start_events()
 
+# ВАЖНО: Слушаем Bots LongPoll, парсим событие через event.object.message
 for event in longpoll.listen():
-    # УБРАНО 'and event.to_me' — теперь бот слышит ВСЕ сообщения в беседах
-    if event.type == VkEventType.MESSAGE_NEW:
+    if event.type == VkBotEventType.MESSAGE_NEW:
+        msg = event.object.message
+        user_id = msg.get('from_id')
+        peer_id = msg.get('peer_id')
+        text = msg.get('text', '')
+        
         reply_id = None
-        rm = getattr(event, 'reply_message', None)
+        rm = msg.get('reply_message')
         if rm:
-            try:
-                reply_id = rm.get('from_id') if isinstance(rm, dict) else getattr(rm, 'from_id', None)
-            except Exception:
-                reply_id = None
+            reply_id = rm.get('from_id')
+            
         try:
-            dispatch(event.user_id, event.peer_id, event.text, reply_id)
+            dispatch(user_id, peer_id, text, reply_id)
         except Exception as e:
             print(f"[DISPATCH ERR] {e}")
